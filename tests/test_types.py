@@ -14,6 +14,7 @@ from llm_gate.config import ProviderConfig, providers_from_dicts
 from llm_gate.gate import LLMGate
 from llm_gate.hooks import MetricsHook, StatsHook
 from llm_gate.rate_limiter import AsyncRateLimiter
+from llm_gate.sync import SyncLLMGate
 from llm_gate.transport import TransportConfig, transports_from_dicts
 from llm_gate.types import CallAttemptEvent, CallError, CallResult, PingResult
 from llm_gate.yaml_loader import GateConfig, load_config
@@ -145,6 +146,7 @@ def test_public_exports() -> None:
         "PingResult": PingResult,
         "ProviderConfig": ProviderConfig,
         "StatsHook": StatsHook,
+        "SyncLLMGate": SyncLLMGate,
         "TransportConfig": TransportConfig,
         "load_config": load_config,
         "providers_from_dicts": providers_from_dicts,
@@ -154,4 +156,4 @@ def test_public_exports() -> None:
     for name, obj in expected.items():
         assert getattr(llm_gate, name) is obj
     assert "load_providers" not in llm_gate.__all__
-    assert llm_gate.__version__ == "0.2.0"
+    assert llm_gate.__version__ == "0.3.0"
