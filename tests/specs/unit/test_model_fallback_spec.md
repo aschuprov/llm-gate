@@ -126,8 +126,8 @@ ladder, and `reset_cooldowns()`.
 - **When** `complete()` runs
 - **Then** each model consumed THREE create calls (normal retry ladder — no
   skip state), models ["primary"]*3 + ["second"]*3, final `error.quota_retry_at
-  is None`, and every `_quota_until` entry <= now+2000 (terminal-sized 30-min
-  cooldown, NOT the ~39000 s announced window).
+  is None`, `_quota_until` non-empty, and every entry <= now+2000
+  (terminal-sized 30-min cooldown, NOT the ~39000 s announced window).
 
 #### test_zero_cooldown_retried_on_next_complete (new — loops terminal=0 via
 timeout AND unavailable=0 via 404)

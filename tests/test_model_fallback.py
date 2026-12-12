@@ -282,6 +282,7 @@ async def test_honour_announced_quota_false_runs_normal_ladder(
     assert _models_called(client) == ["primary"] * 3 + ["second"] * 3
     assert result.error.quota_retry_at is None
     now = time.time()
+    assert gate._quota_until  # generic terminal cooldown WAS written
     for until in gate._quota_until.values():
         # terminal-sized cooldown, never the ~39000 s announced window
         assert until <= now + 2000
