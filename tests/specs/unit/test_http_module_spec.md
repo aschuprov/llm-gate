@@ -93,10 +93,18 @@ importable (deliberate behavior change; opt-outs: `ca_bundle`,
   backs direct providers too, not just proxied ones), `False`, the ca_bundle
   path, and `True`.
 
+#### test_real_truststore_loader_yields_ssl_context_on_httpx_path
+- **Given** the REAL `_load_truststore` (re-patched over the autouse
+  `_no_truststore` pin), truststore importable (importorskip otherwise), a
+  default httpx gate with a direct provider
+- **When** a client is built
+- **Then** `AsyncClient` receives `verify=` that is a real `ssl.SSLContext`
+  instance — the production default-path wiring, not a Mock sentinel.
+
 #### test_client_init_log_names_module_never_url
 - **Given** an http transport whose URL carries credentials
   (`http://user:secret@...`) on a default httpx gate
-- **When** client construction runs under INFO capture
+- **When** client construction runs under DEBUG capture
 - **Then** some INFO record of `llm_gate.gate` names the module
   (`httpx.AsyncClient`); the credential URL (and its userinfo) appears in NO
   captured record at any level.
@@ -137,4 +145,5 @@ importable (deliberate behavior change; opt-outs: `ca_bundle`,
 | test_httpx2_module_builds_client_with_same_kwargs_and_logs_module_name | new |
 | test_httpx2_path_never_applies_truststore | new |
 | test_truststore_precedence_on_httpx_path | new |
+| test_real_truststore_loader_yields_ssl_context_on_httpx_path | new |
 | test_client_init_log_names_module_never_url | new (extends B29 pin of test_gate.py) |

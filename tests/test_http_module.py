@@ -4,6 +4,7 @@ Spec: tests/specs/unit/test_http_module_spec.md
 """
 
 import logging
+import ssl
 import sys
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import pytest
 import llm_gate.gate
 from llm_gate.config import ProviderConfig
 from llm_gate.gate import LLMGate
+from llm_gate.gate import _load_truststore as _real_load_truststore
 from llm_gate.transport import TransportConfig
 
 MESSAGES = [{"role": "user", "content": "Hello"}]
@@ -198,6 +200,33 @@ async def test_truststore_precedence_on_httpx_path(
             assert verify is sentinel_ctx  # identity: the truststore context itself
 
 
+async def test_real_truststore_loader_yields_ssl_context_on_httpx_path(
+    monkeypatch: pytest.MonkeyPatch,
+    make_provider: Callable[..., ProviderConfig],
+    fake_client: Callable[..., SimpleNamespace],
+) -> None:
+    """Production wiring: the real loader hands a truststore SSLContext in.
+
+    The autouse `_no_truststore` fixture pins the loader off for every other
+    test; re-patch the original (bound at module import, before the fixture
+    swaps the module attribute) so the real code path executes once.
+    """
+    pytest.importorskip("truststore")
+    monkeypatch.setattr(llm_gate.gate, "_load_truststore", _real_load_truststore)
+    provider = make_provider("ts_real")
+    with (
+        patch("llm_gate.gate.httpx.AsyncClient") as mock_http,
+        patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
+    ):
+        mock_openai.return_value = fake_client("OK")
+        gate = LLMGate(providers=[provider])
+        result = await gate.complete(messages=MESSAGES, temperature=0.3)
+
+    assert result.ok is True
+    verify = mock_http.call_args.kwargs["verify"]
+    assert isinstance(verify, ssl.SSLContext)
+
+
 async def test_client_init_log_names_module_never_url(
     make_provider: Callable[..., ProviderConfig],
     make_transport: Callable[..., TransportConfig],
@@ -214,7 +243,7 @@ async def test_client_init_log_names_module_never_url(
     ):
         mock_openai.return_value = fake_client("OK")
         gate = LLMGate(providers=[provider], transports=[corp_gw])
-        with caplog.at_level(logging.INFO, logger="llm_gate.gate"):
+        with caplog.at_level(logging.DEBUG, logger="llm_gate.gate"):
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
     assert result.ok is True
     assert any(
