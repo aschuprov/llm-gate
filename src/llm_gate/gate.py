@@ -9,14 +9,20 @@ CallResult(ok=False, ...).
 # pyright: strict
 
 import asyncio
+import importlib
+import importlib.util
 import logging
 import random
 import re
+import ssl
 import time
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 
-import httpx
+# Default-path module object: _resolve_http_module("httpx") resolves to this
+# same sys.modules entry, so patching llm_gate.gate.httpx.AsyncClient keeps
+# gating the default construction site.
+import httpx  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from openai import AsyncOpenAI
 
 from llm_gate.config import ProviderConfig
@@ -33,6 +39,24 @@ from llm_gate.transport import TransportConfig
 from llm_gate.types import CallAttemptEvent, CallError, CallResult, PingResult
 
 logger = logging.getLogger(__name__)
+
+# Supported HTTP client modules; the module itself is resolved lazily at
+# client-construction time so an unselected extra is never imported.
+_HTTP_MODULE_NAMES: tuple[str, ...] = ("httpx", "httpx2")
+_find_spec = importlib.util.find_spec  # alias seam: tests patch this
+
+
+def _resolve_http_module(name: str) -> Any:
+    """Resolve the HTTP client module by name (same object as `import name`)."""
+    return importlib.import_module(name)
+
+
+def _load_truststore() -> Any | None:
+    """Return the truststore module when importable, else None (never raises)."""
+    try:
+        return importlib.import_module("truststore")
+    except ImportError:
+        return None
 
 
 class ProviderInitError(Exception):
@@ -122,15 +146,27 @@ class LLMGate:
         transports: list[TransportConfig] | None = None,
         stats_hook: StatsHook | None = None,
         metrics_hook: MetricsHook | None = None,
+        http_module: Literal["httpx", "httpx2"] = "httpx",
     ) -> None:
         """Initialize the gate with providers tried in order.
 
         Raises:
-            ValueError: On duplicate provider names, blank provider name,
-                negative rate_limit_interval, max_concurrent < 1, negative
-                cooldown fields, blank transport name, duplicate transport
-                names, or a provider referencing an unknown transport.
+            ValueError: On an unknown or uninstalled http_module, duplicate
+                provider names, blank provider name, negative
+                rate_limit_interval, max_concurrent < 1, negative cooldown
+                fields, blank transport name, duplicate transport names, or
+                a provider referencing an unknown transport.
         """
+        if http_module not in _HTTP_MODULE_NAMES:
+            choices = ", ".join(repr(n) for n in _HTTP_MODULE_NAMES)
+            raise ValueError(f"http_module must be one of {choices}, got {http_module!r}")
+        if _find_spec(http_module) is None:
+            raise ValueError(
+                f"http_module {http_module!r} is not installed; install it with: "
+                f"pip install 'llm-gate[{http_module}]'"
+            )
+        self._http_module: str = http_module
+
         names = [p.name for p in providers]
         for name in names:
             if not name or not name.strip():
@@ -187,8 +223,9 @@ class LLMGate:
         # Values are Any-typed: tests inject SimpleNamespace fakes.
         self._clients: dict[str, Any] = {}
         self._transports: dict[str, TransportConfig] = {t.name: t for t in transports}
-        # HTTP clients the gate constructed itself (owned; closed in aclose)
-        self._http_clients: dict[str, httpx.AsyncClient] = {}
+        # HTTP clients the gate constructed itself (owned; closed in aclose).
+        # Any: httpx2 clients are not httpx.AsyncClient, tests inject fakes.
+        self._http_clients: dict[str, Any] = {}
         self._limiters: dict[str, AsyncRateLimiter | asyncio.Semaphore] = {}
         # dynamic model switching: "provider:model" -> epoch-until the model's
         # quota is exhausted (from 429 RetryInfo), and provider -> last good model
@@ -205,10 +242,32 @@ class LLMGate:
 
         logger.info("LLMGate initialized with %d provider(s): %s", len(providers), names)
 
+    def _resolve_verify(
+        self, transport: TransportConfig | None
+    ) -> str | bool | ssl.SSLContext:
+        """Resolve the AsyncClient `verify` kwarg for a provider's transport.
+
+        Precedence: ca_bundle path > verify_ssl=False > truststore (httpx
+        path only) > True. Truststore anchors TLS on the OS certificate
+        store and also backs direct (transport=None) providers; the httpx2
+        path keeps plain True (unchanged vs 0.2.0).
+        """
+        ca_bundle = transport.ca_bundle if transport is not None else None
+        verify_ssl = transport.verify_ssl if transport is not None else True
+        if ca_bundle:
+            return ca_bundle
+        if not verify_ssl:
+            return False
+        if self._http_module == "httpx":
+            ts = _load_truststore()
+            if ts is not None:
+                return ts.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        return True
+
     async def _get_client(self, provider: ProviderConfig) -> Any:
         """Lazily construct (and cache) the OpenAI client for a provider.
 
-        The gate always builds the httpx client itself (trust_env=False —
+        The gate always builds the HTTP client itself (trust_env=False —
         ambient proxy env vars can never hijack a provider) and passes it via
         http_client=.
 
@@ -258,10 +317,9 @@ class LLMGate:
                     f"has no usable URL"
                 )
 
-        # TLS resolution (always explicit): ca_bundle path wins over the flag
-        verify: str | bool = True
-        if transport is not None:
-            verify = transport.ca_bundle or transport.verify_ssl
+        # TLS resolution (always explicit): ca_bundle path wins over the flag;
+        # on the httpx path the OS trust store (truststore) backs verify=True
+        verify = self._resolve_verify(transport)
 
         client_kwargs: dict[str, Any] = {
             "timeout": provider.timeout,
@@ -271,8 +329,14 @@ class LLMGate:
         if transport is not None and transport.type in ("http", "socks5"):
             client_kwargs["proxy"] = url
 
+        # single construction site: only the module reference differs between
+        # the httpx and httpx2 paths
+        http_mod = _resolve_http_module(self._http_module)
+        logger.info(
+            "building %s.AsyncClient for provider '%s'", self._http_module, provider.name
+        )
         try:
-            http_client = httpx.AsyncClient(**client_kwargs)
+            http_client = http_mod.AsyncClient(**client_kwargs)
         except ImportError as e:
             # socks5 without socksio: httpx raises a plain ImportError at
             # construction time, before the SDK client is ever built
@@ -287,9 +351,9 @@ class LLMGate:
                 base_url=provider.api_base_url,
                 max_retries=0,
                 default_headers=provider.extra_headers,
-                # openai stubs reference a vendored httpx namespace; the real
-                # httpx client is the runtime-compatible type for http_client=
-                http_client=cast(Any, http_client),
+                # http_client is Any: the gate-built client comes from the
+                # selected HTTP module (httpx or httpx2)
+                http_client=http_client,
             )
         except Exception:
             # Don't leak the HTTP client if the SDK constructor rejects it

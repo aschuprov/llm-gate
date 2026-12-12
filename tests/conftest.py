@@ -49,6 +49,18 @@ def no_real_clients(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_truststore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin truststore OUT of every test; truststore tests re-patch it (inner wins).
+
+    truststore is installed in the dev venv ([tls] extra); without this pin the
+    httpx path would hand every client a truststore SSLContext and the TLS
+    baselines (verify=True) would drift. Tests exercising truststore patch
+    llm_gate.gate._load_truststore inside the test body.
+    """
+    monkeypatch.setattr(llm_gate.gate, "_load_truststore", lambda: None)
+
+
 @pytest.fixture
 def make_transport(monkeypatch: pytest.MonkeyPatch) -> Callable[..., TransportConfig]:
     """Factory for test TransportConfig objects.
