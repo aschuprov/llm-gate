@@ -25,6 +25,13 @@ BOTH `llm_gate.gate.AsyncOpenAI` and `llm_gate.gate.httpx.AsyncClient`; construc
 tests re-patch inside the test body — the inner patch wins. Hooks are asserted with
 plain `Mock` (`call_count`/`call_args`), never `AsyncMock`.
 
+The pluggable HTTP module adds module-resolution seams instead of new patch targets:
+`http_module` tests patch `llm_gate.gate._find_spec` (installability) and
+`llm_gate.gate._resolve_http_module` (fake module object). The default path needs no
+patching — `_resolve_http_module("httpx")` returns the same `sys.modules` object the
+autouse guard already blocks, so every pre-existing construction test survives
+unchanged.
+
 ### Fixture catalog
 
 In `tests/conftest.py`:
@@ -45,7 +52,11 @@ nothing while coupling ~20 fallback tests to transport code); `openai_error(stat
 helper (httpx.Request + httpx.Response; factories for openai exception classes);
 `no_real_clients` autouse (blocks BOTH `llm_gate.gate.AsyncOpenAI` and
 `llm_gate.gate.httpx.AsyncClient` with `side_effect=AssertionError` — construction
-tests re-patch inside the test body; inner patch wins).
+tests re-patch inside the test body; inner patch wins);
+`_no_truststore` autouse (neutralizes `llm_gate.gate._load_truststore` to
+`lambda: None` — every test starts from the truststore-absent baseline, so TLS
+default tests keep asserting `verify=True`; truststore tests re-patch
+`_load_truststore` inside the test body — inner patch wins).
 
 `make_transport(monkeypatch)` — factory producing a `TransportConfig`
 (default name `"t1"`; `type` always passed explicitly — it determines the test's
@@ -64,10 +75,42 @@ after the factory.
 - Cooldown asserts are RANGES captured immediately before assert: quota
   (now, now+delay+5]; 6h > now+5*3600; 30min > now+25*60; unannounced ≤ now+3605.
 - Ordering: message-tag lists, not clocks.
+- Sync-façade tests coordinate threads ONLY via `threading.Event` with bounded
+  waits (`wait(5)` asserted True). No `threading.active_count()` assertions;
+  worker-exit checks poll `threading.enumerate()` BY NAME with a ≤2 s bound.
+  Exactly one negative wait exists in the suite — 0.2 s, proving close() is
+  still draining while an in-flight call is parked; every other wait must
+  succeed within its bound.
+- Blocking fakes inside the worker loop park via
+  `run_in_executor(None, evt.wait, 10)` — BOUNDED, never a bare `evt.wait()`:
+  executor threads are non-daemon, so an unbounded park would hang pytest at
+  interpreter exit even after the assert passes (the event is set after the
+  assert to release the parked thread).
+- `close()` dead-worker loop windows (aclose submit on a stopped loop, stop on
+  a closed loop) are guarded in CODE (bounded `result(timeout=5)`, guarded
+  `call_soon_threadsafe`) and intentionally NOT test-pinned — the crash-test
+  spec documents the expected `Task was destroyed` stderr noise instead.
 - `asyncio_mode="auto"` + `asyncio_default_fixture_loop_scope="function"` in pyproject.
 - caplog always with `caplog.at_level(level, logger="llm_gate.<mod>")`.
 
-## Behavior contract B1-B29 (canonical matrix)
+## Per-file counts (202 total)
+
+| File | N | Focus |
+|---|---|---|
+| test_gate.py | 74 | construction validation, retry ladder, transports, TLS kwargs, lifecycle |
+| test_model_fallback.py | 32 | model chains, affinity, quota-window parsing, cooldown semantics |
+| test_sync.py | 15 | SyncLLMGate façade: worker lifecycle, close drain, passthroughs |
+| test_circuit_breaker.py | 14 | bundled breaker state machine |
+| test_config.py | 10 | strict provider parsing incl. cooldown keys |
+| test_types.py | 9 | public surface: exports, versions, result shapes |
+| test_transport.py | 9 | strict transport parsing, URL rules, TLS contradiction |
+| test_validate.py | 8 | validate() preflight: env resolution, transport shape, ordering |
+| test_yaml_loader.py | 8 | YAML onboarding round-trip |
+| test_http_module.py | 8 | http_module selection, truststore precedence, log hygiene |
+| test_hooks.py | 8 | hook protocols swallow exceptions |
+| test_rate_limiter.py | 7 | bundled limiter spacing |
+
+## Behavior contract B1-B33 (canonical matrix)
 
 | # | Behavior | Covering tests (file :: name) |
 |---|---|--- |
@@ -98,5 +141,9 @@ after the factory.
 | B25 | Ctor-failure leak seal: AsyncOpenAI(...) rejects → the gate-built httpx client's aclose awaited EXACTLY once, exception propagates, client enters no registry | gate :: test_client_ctor_failure_closes_built_httpx_client |
 | B26 | Lifecycle ownership: _http_clients registry one client per provider (shared transport still one each); aclose() closes SDK clients then owned httpx clients (each awaited exactly once, warn-and-continue per item), clears BOTH dicts; second aclose() is a no-op | gate :: test_aclose_closes_owned_httpx_clients |
 | B27 | load_config/GateConfig round-trip: llm.transports parsed strictly (unknown key inside a transport entry → ValueError); providers+transports fields assert exactly; missing/empty transports section → []; enabled:false → GateConfig([], []) BEFORE parsing either section (0/null still parse); empty/comment-only doc → ([], []); unknown transport ref in YAML passes load_config and surfaces as ValueError at LLMGate init naming both sides | yaml_loader :: test_load_config_happy_path_with_sibling_keys, test_load_config_disabled_returns_empty_gate_config, test_load_config_missing_llm_section_returns_empty, test_load_config_optional_defaults, test_load_config_unknown_transport_key_raises, test_load_config_unknown_transport_reference_surfaces_at_gate_init |
-| B28 | Public surface: __all__ == exactly 16 names (set equality), every name resolves to its submodule identity, load_providers ABSENT, __version__ == "0.2.0" | types :: test_public_exports |
-| B29 | Log hygiene: client-init line carries provider name + transport name + type ("via transport 'corp-gw' (http)" / "(none) (direct)"); the transport URL appears in NO log record at any level for the init path | gate :: test_transport_log_names_transport_not_url |
+| B28 | Public surface: __all__ == exactly 17 names (set equality), every name resolves to its submodule identity (SyncLLMGate included), load_providers ABSENT, __version__ == "0.3.0" | types :: test_public_exports |
+| B29 | Log hygiene: client-init line carries the http module name + provider name + transport name + type ("building httpx.AsyncClient for provider 'p1'", "via transport 'corp-gw' (http)" / "(none) (direct)"); the transport URL appears in NO log record at any level for the init path | gate :: test_transport_log_names_transport_not_url; http_module :: test_client_init_log_names_module_never_url |
+| B30 | http_module selection: ctor rejects unknown names (message lists httpx AND httpx2) and uninstalled modules (message names the pip extra `llm-gate[httpx2]`); default path builds via the module-level httpx (same sys.modules object — autouse patch keeps gating); httpx2 path builds via the resolved module with IDENTICAL kwargs (timeout, trust_env=False, verify, proxy for routed) and AsyncOpenAI receives that client as http_client; truststore precedence ca_bundle > verify_ssl=False > truststore(httpx only) > True, httpx2 path never sees the SSLContext; real truststore loader yields an ssl.SSLContext on the httpx path; GATE-level import invariant: a default-path gate call does not (re)import httpx2 (openai imports httpx2 transitively at conftest import, so the pin is delitem-scrub then never-reimport — NOT process-level absence) | http_module :: all 8 |
+| B31 | Cooldowns as config: ProviderConfig defaults == former constants (1800/21600/3600, honour True); strict parse round-trips all 4 keys; ctor rejects negative _s values naming provider AND field; each field overrides its window (terminal/unavailable via _quota_until ranges, unannounced via quota_retry_at); honour_announced_quota=False → announced 429 runs the normal ladder, chain moves on, final error has quota_retry_at None and no announced-window entry; 0 disables — the model is RE-attempted on the NEXT complete() (same call still moves the chain); reset_cooldowns() clears _quota_until, KEEPS affinity | config :: test_provider_config_cooldown_defaults, test_providers_from_dicts_accepts_cooldown_keys; gate :: test_negative_cooldown_fields_raise_value_error; model_fallback :: test_custom_terminal_cooldown_field_used, test_custom_unavailable_cooldown_field_used, test_custom_unannounced_rate_limit_cooldown_field_used, test_honour_announced_quota_false_runs_normal_ladder, test_zero_cooldown_retried_on_next_complete, test_reset_cooldowns_clears_quota_skip_keeps_affinity |
+| B32 | validate() preflight: no network, no env writes, no client construction; empty list when everything resolvable; per provider — API key env unset OR empty → message naming provider + env NAME (never a value); referenced http/socks5 transport with unset/empty url_env → message naming transport + env (literal-url and direct transports contribute nothing); pass 2 walks ALL transports — unknown type, direct with url fields, http/socks5 without exactly one URL source; output is config order (providers then transports), first-occurrence dedup (shared transport reports once) | validate :: all 8; sync :: test_validate_passthrough_matches_inner_gate |
+| B33 | SyncLLMGate façade: ctor returns only after the inner gate is ready on the worker thread's OWN loop (named daemon thread, loop running, inner is LLMGate); custom thread_name used by worker AND hooks fire there; inner ctor ValueError re-raised on the CALLING thread with the worker cleaned up; complete() forwards args verbatim (model, temperature, response_format, timeout, agent_type) and never raises on provider failure; 8 concurrent caller threads all succeed; after close → RuntimeError; inside a running loop → RuntimeError; close() drains in-flight calls cooperatively (0.2 s negative proof, then release → ok result with released content; NEVER cancels), inner aclose exactly once, idempotent, worker stopped + loop not running; `with` block closes on exit; reset_cooldowns/validate passthroughs match the inner gate; worker death mid-call → later complete returns GateClosed CallResult; worker crash with a parked call → straggler completes with WorkerThreadLost after the join | sync :: all 15 |
