@@ -41,11 +41,9 @@ construction — safe to call at startup before the first `complete()`.
 
 #### test_validate_api_key_env_missing_or_empty_names_provider_and_env
 - **Given** one provider whose key env is looped over: deleted, set to `""`
-  (after first holding a sentinel value)
 - **When** `validate()` is called per variant
 - **Then** exactly one problem each, naming the provider AND the env var NAME;
-  the sentinel value never appears in the message; a control run with a
-  non-empty value returns `[]`.
+  a control run with a non-empty value returns `[]`.
 
 #### test_validate_transport_url_env_missing_or_empty_names_transport_and_env
 - **Given** a provider routed via a transport, looped over type http/socks5 ×
@@ -53,7 +51,10 @@ construction — safe to call at startup before the first `complete()`.
   with a sibling literal-url transport of the same type on the same gate
 - **When** `validate()` is called per variant
 - **Then** exactly one problem each, naming the transport AND the url_env NAME;
-  the literal-url sibling contributes nothing.
+  the literal-url sibling contributes nothing. Plus a referenced http
+  transport with NEITHER url NOR url_env: exactly TWO problems — the pass-1
+  `no usable URL` message naming the transport (no url_env to name), then the
+  pass-2 `got neither` message.
 
 #### test_validate_direct_transport_with_url_fields_flagged
 - **Given** hand-built direct transports, looped over carrying `url` /

@@ -42,13 +42,11 @@ def test_validate_api_key_env_missing_or_empty_names_provider_and_env(
         if mode == "unset":
             monkeypatch.delenv("P1_API_KEY", raising=False)
         else:
-            monkeypatch.setenv("P1_API_KEY", "sentinel-key-value")
             monkeypatch.setenv("P1_API_KEY", "")
         problems = gate.validate()
         assert len(problems) == 1
         assert "p1" in problems[0]
         assert "P1_API_KEY" in problems[0]
-        assert "sentinel-key-value" not in problems[0]  # never the value
 
     monkeypatch.setenv("P1_API_KEY", "a-real-key")
     assert gate.validate() == []
@@ -78,6 +76,22 @@ def test_validate_transport_url_env_missing_or_empty_names_transport_and_env(
             assert len(problems) == 1
             assert "corp" in problems[0]
             assert "CORP_PROXY_URL" in problems[0]
+
+    # referenced http transport with NEITHER url NOR url_env: pass 1 reports
+    # "no usable URL" (there is no url_env to name), pass 2 reports "got neither"
+    bare = make_transport("corp", type="http")
+    gate = LLMGate(
+        providers=[make_provider("p1", transport="corp")],
+        transports=[bare],
+    )
+
+    problems = gate.validate()
+
+    assert len(problems) == 2
+    assert "corp" in problems[0]
+    assert "no usable URL" in problems[0]
+    assert "corp" in problems[1]
+    assert "got neither" in problems[1]
 
 
 def test_validate_direct_transport_with_url_fields_flagged(

@@ -10,7 +10,6 @@ CallResult(ok=False, ...).
 
 import asyncio
 import logging
-import os
 import random
 import re
 import time
@@ -787,7 +786,7 @@ class LLMGate:
                 problems.append(msg)
 
         for provider in self.providers:
-            if not os.environ.get(provider.api_key_env):
+            if not provider.get_api_key():
                 add(
                     f"provider '{provider.name}': environment variable "
                     f"'{provider.api_key_env}' is not set"
