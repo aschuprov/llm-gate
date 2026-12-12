@@ -154,7 +154,9 @@ class SyncLLMGate:
         Blocks the calling thread until the inner gate resolves the call
         (bounded by the provider timeout ladder — same semantics as the
         async path). Raises only for the two programming errors: a closed
-        gate, or a call from inside a running event loop.
+        gate, or a call from inside a running event loop. If the worker
+        thread dies abnormally without close(), an in-flight call blocks
+        until close() completes it with WorkerThreadLost.
         """
         if self._closed:
             raise RuntimeError("SyncLLMGate is closed")
@@ -219,7 +221,9 @@ class SyncLLMGate:
         never-raise parity); close() blocks until every pending call
         resolves naturally. The inner gate's aclose() runs exactly once.
         Straggler futures from a dead worker are completed after the join
-        (no writer remains, so this is race-free).
+        (no writer remains, so this is race-free). A concurrent second
+        close() returns as soon as the flag flips — only the first caller
+        drains and joins.
         """
         with self._close_lock:
             if self._closed:
@@ -233,15 +237,29 @@ class SyncLLMGate:
                 break
             self._drained.wait(0.05)
         if self._thread.is_alive():
+            # Build the coroutine first so a failed submit cannot leak it
+            # un-awaited (mirror of complete()'s coro.close() discipline).
+            # Attribute lookup at CALL time keeps the aclose-exactly-once
+            # contract intact when the inner method is wrapped post-ctor.
+            aclose_coro = self._gate.aclose()
             try:
-                # attribute lookup at CALL time: keeps the aclose-exactly-once
-                # contract intact when the inner method is wrapped post-ctor
-                asyncio.run_coroutine_threadsafe(
-                    self._gate.aclose(), self._loop
-                ).result()
-            except Exception:
-                logger.warning("inner gate aclose failed", exc_info=True)
-            self._loop.call_soon_threadsafe(self._loop.stop)
+                aclose_fut = asyncio.run_coroutine_threadsafe(aclose_coro, self._loop)
+            except RuntimeError:
+                aclose_coro.close()
+                logger.warning("inner gate aclose could not be submitted", exc_info=True)
+            else:
+                try:
+                    # Bounded: on a stopped-but-open loop the callback never
+                    # runs and an unbounded result() would hang close() forever
+                    aclose_fut.result(timeout=5.0)
+                except Exception:
+                    logger.warning("inner gate aclose failed", exc_info=True)
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            except RuntimeError:
+                # loop already closed by a dead/dying worker — the join and
+                # straggler completion below still terminate close() cleanly
+                logger.warning("worker loop already closed", exc_info=True)
         self._thread.join()
         for fut in list(self._pending):
             if not fut.done():

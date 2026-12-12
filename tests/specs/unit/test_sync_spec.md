@@ -193,6 +193,18 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
 - The crash test prints a harmless "Task was destroyed but it is pending!"
   stderr line at GC of the abandoned `complete()` task on the closed loop —
   expected noise, not a failure.
+- Abnormal worker death racing `close()` (loop closed or stopped-but-open
+  while the thread still reports alive) is guarded, not test-pinned: the
+  aclose submit failure closes the coroutine, the aclose wait is bounded at
+  5 s, and a `RuntimeError` from the loop-stop call is swallowed with a
+  warning — `close()` always reaches the join and straggler completion.
+  These micro-windows cannot be reproduced deterministically without fake
+  thread objects that would hang the drain loop themselves; verified by
+  review.
+- A racing second `close()` returns at the flag flip before the first
+  caller finishes draining; only the first caller drains and joins.
+- In-flight calls on a worker that died without `close()` block until
+  `close()` completes them with `WorkerThreadLost`.
 
 ## Provenance
 
