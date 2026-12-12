@@ -190,6 +190,9 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
 - Parks in the executor pool are time-bounded (10 s) because executor threads
   are non-daemon — an unbounded park would hang interpreter exit even after
   the assertion passes.
+- The crash test prints a harmless "Task was destroyed but it is pending!"
+  stderr line at GC of the abandoned `complete()` task on the closed loop —
+  expected noise, not a failure.
 
 ## Provenance
 
