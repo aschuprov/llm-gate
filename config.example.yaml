@@ -1,0 +1,97 @@
+# llm-gate configuration template.
+#
+# Copy to config.yaml and edit. Every option below is documented inline;
+# commented-out lines show optional keys with their defaults.
+#
+# Parsing is STRICT: a typo or an unknown key raises ValueError naming the
+# entry and the key — nothing is silently ignored.
+#
+# Load with:
+#     from llm_gate import LLMGate, load_config
+#     cfg = load_config("config.yaml")
+#     gate = LLMGate(cfg.providers, cfg.transports)
+
+llm:
+  # Kill switch: explicit `enabled: false` disables the whole gate and
+  # returns an empty config before any section is parsed.
+  # Falsy-but-not-false values (0, null) do NOT disable. Default: true.
+  enabled: true
+
+  # ---------------------------------------------------------------- providers
+  # The chain is tried top to bottom; the first success wins. Required keys
+  # per entry: name, api_base_url, model, api_key_env.
+  providers:
+    - name: primary                    # reference key used in logs and results
+      api_base_url: https://api.example.invalid/v1
+      model: gpt-4o-mini
+      api_key_env: PRIMARY_API_KEY     # NAME of the env var holding the key;
+                                       # resolved lazily at first use — never
+                                       # logged, never stored in this file
+      transport: corp-gw               # optional: route egress through a named
+                                       # transport (see below); omit → direct
+
+      # ---- optional provider keys (defaults shown) ----
+      # timeout: 60.0                  # seconds, applied to every request
+      # max_retries: 2                 # retry attempts per model before the
+                                       # chain moves on
+      # initial_retry_delay: 5.0       # seconds; doubles after each failure
+      # rate_limit_interval: 0.0       # min seconds between request starts;
+                                       # 0.0 disables pacing
+      # max_concurrent: null           # parallel-request cap; supersedes
+                                       # rate_limit_interval when set
+      # fallback_models:               # same-provider models to try when the
+      #   - gpt-4o                     # primary is unavailable or quota-bound
+      # extra_headers:                 # sent with every request
+      #   X-Custom-Header: value
+
+    - name: backup                     # second tier of the chain: used when
+      api_base_url: https://backup.example.invalid/v1   # every primary model
+      model: llama-3.1-8b-instruct                     # failed (including its
+      api_key_env: BACKUP_API_KEY                     # fallbacks)
+      # transport: socks-relay        # this provider egresses directly
+
+  # --------------------------------------------------------------- transports
+  # Named HTTP egress routes. Referenced by providers via `transport: <name>`.
+  # Unreferenced transports are allowed. Required keys per entry: name, type.
+  # TLS options apply to ALL types — a corporate TLS interceptor can sit on a
+  # direct route too.
+  transports:
+    - name: corp-gw                    # referenced by `primary` above
+      type: http                       # "direct" | "http" | "socks5"
+      url_env: CORP_PROXY_URL          # env var NAME holding the proxy URL
+                                       # (keeps hosts out of configs);
+                                       # resolved lazily at first use.
+                                       # Exactly one of url / url_env is
+                                       # required for http and socks5.
+      # url: http://proxy.example.invalid:8080   # literal URL instead of
+                                       # url_env; scheme must match the type
+                                       # (http/https for http)
+      # verify_ssl: true               # false → accept TLS inspection /
+                                       # self-signed certificates
+      # ca_bundle: /etc/ssl/corp.pem   # CA bundle file path; cannot be
+                                       # combined with verify_ssl: false
+
+    - name: socks-relay
+      type: socks5                     # needs the [socks] extra:
+                                       # pip install llm-gate[socks]
+      url: socks5h://127.0.0.1:1080    # socks5h resolves DNS at the relay
+                                       # (recommended); socks5:// resolves
+                                       # locally. A missing socksio install
+                                       # fails only this route's providers at
+                                       # init time — the chain falls through.
+      # url_env: SOCKS_PROXY_URL       # env-var variant, same XOR rule
+      # verify_ssl: true
+      # ca_bundle: /etc/ssl/corp.pem
+
+    # A direct route is implicit: providers without `transport` connect
+    # straight to their api_base_url. Ambient HTTP_PROXY / HTTPS_PROXY /
+    # ALL_PROXY env vars are deliberately NOT honored — every route is
+    # explicit. To use an env-var proxy, define an http transport with
+    # url_env: HTTPS_PROXY.
+    #
+    # type: direct takes NO url / url_env keys (ValueError if present);
+    # declare it only to attach TLS options to a named direct route:
+    #
+    # - name: direct-tls
+    #   type: direct
+    #   ca_bundle: /etc/ssl/corp.pem

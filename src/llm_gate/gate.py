@@ -1,0 +1,776 @@
+"""LLMGate: quota-aware multi-provider router for OpenAI-compatible endpoints.
+
+Routes chat-completion calls across a provider chain with a retry ladder, quota
+cooldowns, model affinity, and health ping; typed CallResult outcomes with hook
+support. complete() never raises: every failure is returned as
+CallResult(ok=False, ...).
+"""
+
+# pyright: strict
+
+import asyncio
+import logging
+import random
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, cast
+
+import httpx
+from openai import AsyncOpenAI
+
+from llm_gate.config import ProviderConfig
+from llm_gate.hooks import (
+    MetricsHook,
+    StatsHook,
+    emit_error,
+    emit_retry,
+    emit_retry_success,
+    emit_stats,
+)
+from llm_gate.rate_limiter import AsyncRateLimiter
+from llm_gate.transport import TransportConfig
+from llm_gate.types import CallAttemptEvent, CallError, CallResult, PingResult
+
+logger = logging.getLogger(__name__)
+
+
+class ProviderInitError(Exception):
+    """A provider's client could not be initialized (e.g. missing API key)."""
+
+
+class LLMGate:
+    """Router for OpenAI-compatible calls with per-provider fallback.
+
+    Features:
+    - Multiple providers tried in config order
+    - Per-provider limiting: AsyncRateLimiter (min interval) OR Semaphore (max parallel)
+    - Lazy client construction per provider (cached)
+    - Model chain per provider: last-good model first, then primary, then fallbacks
+    - Quota/dead-catalog cooldowns keyed "provider:model" (in-memory)
+    - Typed results; hooks for stats/metrics that can never break the call path
+
+    One instance per event loop: limiters and cached clients bind to the loop
+    of first use — see the "Concurrency & event loops" note in README.md.
+    """
+
+    # a 429 announcing a retry delay of at least this many seconds marks the
+    # model quota-exhausted (skipped until the window expires) instead of retrying
+    QUOTA_SKIP_MIN_SECONDS = 900
+
+    # a 429 WITHOUT an announced retry window (openrouter :free tier) is still
+    # a rate limit: re-probing via the generic 30-min cooldown burned ~390
+    # doomed ~10s calls/day per model (2026-11-01 churn audit). Skip 1h.
+    RATELIMIT_UNANNOUNCED_SKIP_S = 3600
+
+    @staticmethod
+    def _parse_quota_retry_delay(error_message: str) -> float | None:
+        """Extract the announced retry delay (seconds) from a 429 body.
+
+        Google free tier: 'retryDelay': '39064s' (also ISO-8601 'PT10H51M');
+        returns None when no delay is announced (transient rate limit - normal
+        retry ladder applies).
+        """
+        m = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", error_message)
+        if m:
+            return float(m.group(1))
+        m = re.search(
+            r"retryDelay['\"]?\s*[:=]\s*['\"]?PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?",
+            error_message,
+        )
+        if m:
+            h, mi, s = m.groups()
+            return float(h or 0) * 3600 + float(mi or 0) * 60 + float(s or 0)
+        return None
+
+    @staticmethod
+    def _is_retryable_error(error: Exception) -> bool:
+        """Classify an error as retryable (transient) or permanent.
+
+        Retryable: APIConnectionError, APITimeoutError, RateLimitError,
+        InternalServerError. Permanent: AuthenticationError, BadRequestError,
+        PermissionDeniedError, NotFoundError, UnprocessableEntityError, ConflictError.
+        Unknown errors default to non-retryable (with a warning).
+        """
+        error_type = type(error).__name__
+        error_module = type(error).__module__
+
+        if error_module.startswith("openai"):
+            if error_type in (
+                "APIConnectionError",
+                "APITimeoutError",
+                "RateLimitError",
+                "InternalServerError",
+            ):
+                return True
+
+            if error_type in (
+                "AuthenticationError",
+                "BadRequestError",
+                "PermissionDeniedError",
+                "NotFoundError",
+                "UnprocessableEntityError",
+                "ConflictError",
+            ):
+                return False
+
+        logger.warning(
+            "Unknown error type '%s' from module '%s', treating as non-retryable",
+            error_type,
+            error_module,
+        )
+        return False
+
+    def __init__(
+        self,
+        providers: list[ProviderConfig],
+        transports: list[TransportConfig] | None = None,
+        stats_hook: StatsHook | None = None,
+        metrics_hook: MetricsHook | None = None,
+    ) -> None:
+        """Initialize the gate with providers tried in order.
+
+        Raises:
+            ValueError: On duplicate provider names, blank provider name,
+                negative rate_limit_interval, max_concurrent < 1, blank
+                transport name, duplicate transport names, or a provider
+                referencing an unknown transport.
+        """
+        names = [p.name for p in providers]
+        for name in names:
+            if not name or not name.strip():
+                raise ValueError(f"Provider name must be non-empty, got {name!r}")
+        duplicates = {n for n in names if names.count(n) > 1}
+        if duplicates:
+            raise ValueError(f"Duplicate provider names: {sorted(duplicates)}")
+        for provider in providers:
+            if provider.rate_limit_interval < 0:
+                raise ValueError(
+                    f"rate_limit_interval must be non-negative for provider "
+                    f"'{provider.name}', got {provider.rate_limit_interval}"
+                )
+            if provider.max_concurrent is not None and provider.max_concurrent < 1:
+                raise ValueError(
+                    f"max_concurrent must be >= 1 for provider '{provider.name}', "
+                    f"got {provider.max_concurrent}"
+                )
+
+        if transports is None:
+            transports = []
+        transport_names = [t.name for t in transports]
+        for t_name in transport_names:
+            if not t_name or not t_name.strip():
+                raise ValueError(f"Transport name must be non-empty, got {t_name!r}")
+        t_duplicates = {n for n in transport_names if transport_names.count(n) > 1}
+        if t_duplicates:
+            raise ValueError(f"Duplicate transport names: {sorted(t_duplicates)}")
+        known_transports = set(transport_names)
+        for provider in providers:
+            # `is not None` (not truthiness): a blank "" reference must FAIL here
+            if provider.transport is not None and provider.transport not in known_transports:
+                raise ValueError(
+                    f"Provider '{provider.name}' references unknown transport "
+                    f"'{provider.transport}'; available: {sorted(known_transports)}"
+                )
+
+        self.providers = providers
+        self._stats_hook = stats_hook
+        self._metrics_hook = metrics_hook
+
+        # Per-provider lazy clients and limiters (rate limiter OR semaphore).
+        # Values are Any-typed: tests inject SimpleNamespace fakes.
+        self._clients: dict[str, Any] = {}
+        self._transports: dict[str, TransportConfig] = {t.name: t for t in transports}
+        # HTTP clients the gate constructed itself (owned; closed in aclose)
+        self._http_clients: dict[str, httpx.AsyncClient] = {}
+        self._limiters: dict[str, AsyncRateLimiter | asyncio.Semaphore] = {}
+        # dynamic model switching: "provider:model" -> epoch-until the model's
+        # quota is exhausted (from 429 RetryInfo), and provider -> last good model
+        self._quota_until: dict[str, float] = {}
+        self._model_affinity: dict[str, str] = {}
+
+        for provider in providers:
+            if provider.max_concurrent is not None:
+                self._limiters[provider.name] = asyncio.Semaphore(provider.max_concurrent)
+            else:
+                self._limiters[provider.name] = AsyncRateLimiter(
+                    min_interval=provider.rate_limit_interval
+                )
+
+        logger.info("LLMGate initialized with %d provider(s): %s", len(providers), names)
+
+    async def _get_client(self, provider: ProviderConfig) -> Any:
+        """Lazily construct (and cache) the OpenAI client for a provider.
+
+        The gate always builds the httpx client itself (trust_env=False —
+        ambient proxy env vars can never hijack a provider) and passes it via
+        http_client=.
+
+        Raises:
+            ProviderInitError: If the API key env var is unset, the transport's
+                url_env var is unset, or socks support is missing ([socks] extra).
+        """
+        if provider.name in self._clients:
+            return self._clients[provider.name]
+
+        api_key = provider.get_api_key()
+        if not api_key:
+            raise ProviderInitError(
+                f"API key not available for provider '{provider.name}'. "
+                f"Set environment variable: {provider.api_key_env}"
+            )
+
+        logger.info(
+            "Initializing client for provider '%s' with base URL: %s",
+            provider.name,
+            provider.api_base_url,
+        )
+        transport = (
+            self._transports[provider.transport]
+            if provider.transport is not None
+            else None
+        )
+        logger.info(
+            "Provider '%s' via transport '%s' (%s)",
+            provider.name,
+            transport.name if transport is not None else "(none)",
+            transport.type if transport is not None else "direct",
+        )
+
+        url: str | None = None
+        if transport is not None:
+            url = transport.get_url()
+            if transport.type in ("http", "socks5") and not url:
+                if transport.url_env:
+                    raise ProviderInitError(
+                        f"Transport URL not available for provider "
+                        f"'{provider.name}' via transport '{transport.name}'. "
+                        f"Set environment variable: {transport.url_env}"
+                    )
+                raise ProviderInitError(
+                    f"Transport '{transport.name}' of type '{transport.type}' "
+                    f"has no usable URL"
+                )
+
+        # TLS resolution (always explicit): ca_bundle path wins over the flag
+        verify: str | bool = True
+        if transport is not None:
+            verify = transport.ca_bundle or transport.verify_ssl
+
+        client_kwargs: dict[str, Any] = {
+            "timeout": provider.timeout,
+            "trust_env": False,
+            "verify": verify,
+        }
+        if transport is not None and transport.type in ("http", "socks5"):
+            client_kwargs["proxy"] = url
+
+        try:
+            http_client = httpx.AsyncClient(**client_kwargs)
+        except ImportError as e:
+            # socks5 without socksio: httpx raises a plain ImportError at
+            # construction time, before the SDK client is ever built
+            raise ProviderInitError(
+                f"Provider '{provider.name}' requires socks support: {e}. "
+                f"Install llm-gate[socks]"
+            ) from e
+
+        try:
+            client = AsyncOpenAI(
+                api_key=api_key,
+                base_url=provider.api_base_url,
+                max_retries=0,
+                default_headers=provider.extra_headers,
+                # openai stubs reference a vendored httpx namespace; the real
+                # httpx client is the runtime-compatible type for http_client=
+                http_client=cast(Any, http_client),
+            )
+        except Exception:
+            # Don't leak the HTTP client if the SDK constructor rejects it
+            await http_client.aclose()
+            raise
+        self._clients[provider.name] = client
+        self._http_clients[provider.name] = http_client
+        return client
+
+    def _model_chain(self, provider: ProviderConfig) -> list[str]:
+        """Ordered model candidates: last-good model first, then primary, then
+        fallback_models (deduplicated)."""
+        chain: list[str] = []
+        for m in [
+            self._model_affinity.get(provider.name),
+            provider.model,
+            *provider.fallback_models,
+        ]:
+            if m and m not in chain:
+                chain.append(m)
+        return chain
+
+    async def _try_provider(
+        self,
+        provider: ProviderConfig,
+        messages: list[dict[str, str]],
+        temperature: float,
+        model: str | None,
+        agent_type: str,
+        **kwargs: Any,
+    ) -> CallResult:
+        """Try a single provider, walking its model chain.
+
+        An explicit model override pins one model. Otherwise candidates are
+        tried in order; a model whose quota window is marked exhausted
+        (from a 429 RetryInfo) is skipped until the window expires.
+        """
+        try:
+            client = await self._get_client(provider)
+        except ProviderInitError as e:
+            return CallResult(
+                ok=False,
+                error=CallError(
+                    error_type="ProviderInitError", error=str(e), provider=provider.name
+                ),
+            )
+
+        limiter = self._limiters[provider.name]
+        models = [model] if model else self._model_chain(provider)
+
+        last_error: CallError | None = None
+        for m in models:
+            key = f"{provider.name}:{m}"
+            until = self._quota_until.get(key, 0)
+            if until > time.time():
+                logger.info(
+                    "Skipping %s: quota exhausted, retry after %s",
+                    key,
+                    datetime.fromtimestamp(until, tz=timezone.utc).isoformat(),
+                )
+                continue
+
+            params: dict[str, Any] = {
+                "model": m,
+                "messages": messages,
+                "temperature": temperature,
+                "timeout": provider.timeout,
+                **kwargs,
+            }
+
+            attempt_start = time.time()
+            async with limiter:
+                result = await self._execute_call(
+                    provider, client, params, agent_type=agent_type
+                )
+            latency_ms = int((time.time() - attempt_start) * 1000)
+
+            error = result.error
+            if error is not None:
+                last_error = error
+                retry_at = error.quota_retry_at
+                if retry_at is not None:
+                    self._quota_until[key] = retry_at
+                    emit_stats(
+                        self._stats_hook,
+                        CallAttemptEvent(
+                            provider=provider.name,
+                            model=m,
+                            agent_type=agent_type,
+                            status="quota_exhausted",
+                            latency_ms=latency_ms,
+                            error_type=error.error_type,
+                            quota_until=retry_at,
+                        ),
+                    )
+                    logger.warning(
+                        "%s daily quota exhausted - switching model (next try after %s)",
+                        key,
+                        datetime.fromtimestamp(retry_at, tz=timezone.utc).isoformat(),
+                    )
+                else:
+                    if error.status_code in (403, 404):
+                        # dead catalog entry (e.g. 404 gemini-2.5-*): skip for
+                        # hours instead of re-probing it on every call
+                        self._quota_until[key] = time.time() + 6 * 3600
+                        logger.warning("%s permanently unavailable - skipping 6h", key)
+                    else:
+                        # terminal failure after retries (timeout/5xx/conn): cool
+                        # the model down for 30 min. Without this, a dead
+                        # 12-model chain re-walks on EVERY call, burning the task
+                        # timeout before the chain ever reaches the next provider.
+                        self._quota_until[key] = time.time() + 1800
+                        logger.info("%s failed after retries - cooling down 30min", key)
+                    emit_stats(
+                        self._stats_hook,
+                        CallAttemptEvent(
+                            provider=provider.name,
+                            model=m,
+                            agent_type=agent_type,
+                            status="failed",
+                            latency_ms=latency_ms,
+                            error_type=error.error_type,
+                        ),
+                    )
+                continue  # failed for this model - try the next in the chain
+            emit_stats(
+                self._stats_hook,
+                CallAttemptEvent(
+                    provider=provider.name,
+                    model=m,
+                    agent_type=agent_type,
+                    status="success",
+                    latency_ms=latency_ms,
+                ),
+            )
+
+            # success: stick to the model that works until it fails
+            self._model_affinity[provider.name] = m
+            return result
+
+        if last_error is not None:
+            return CallResult(ok=False, error=last_error)
+        return CallResult(
+            ok=False,
+            error=CallError(
+                error_type="AllModelsExhausted",
+                error=f"All models exhausted for provider '{provider.name}'",
+                provider=provider.name,
+            ),
+        )
+
+    async def _execute_call(
+        self,
+        provider: ProviderConfig,
+        client: Any,
+        params: dict[str, Any],
+        agent_type: str,
+    ) -> CallResult:
+        """Execute one API call with the retry ladder and exponential backoff.
+
+        Only transient errors (network, timeout, rate limit, 5xx) are retried;
+        permanent errors fail immediately to allow model/provider fallback.
+        """
+        for attempt in range(provider.max_retries + 1):  # +1 for initial attempt
+            try:
+                response = await client.chat.completions.create(**params)
+
+                # Validate response structure
+                if not hasattr(response, "choices") or response.choices is None:
+                    raise ValueError("Invalid API response: 'choices' is missing or None")
+
+                if not response.choices:
+                    raise ValueError("Invalid API response: 'choices' is empty")
+
+                message = response.choices[0].message
+                message_content = getattr(message, "content", None)
+
+                if message_content is None:
+                    raise ValueError("API returned empty message content")
+
+                if attempt > 0:
+                    total_delay = provider.initial_retry_delay * (2**attempt - 1)
+                    logger.info(
+                        "Provider '%s' succeeded after %d retry attempt(s) "
+                        "(total delay: ~%.1fs)",
+                        provider.name,
+                        attempt,
+                        total_delay,
+                    )
+                    emit_retry_success(self._metrics_hook, provider.name, agent_type)
+
+                return CallResult(
+                    ok=True,
+                    content=message_content,
+                    provider=provider.name,
+                    model=params.get("model"),
+                )
+
+            except Exception as e:
+                error_type = type(e).__name__
+                error_msg = str(e)
+
+                # Extract status code if available (openai errors carry
+                # .response.status_code; kept attribute-agnostic like the original)
+                status_code: int | None = None
+                exc_response = cast(Any, getattr(e, "response", None))
+                if exc_response is not None and hasattr(exc_response, "status_code"):
+                    status_code = exc_response.status_code
+
+                is_retryable = self._is_retryable_error(e)
+                is_last_attempt = attempt == provider.max_retries
+
+                # Quota window announced by the API (e.g. Google free tier:
+                # "retryDelay": "39064s") - retrying inside this call is pointless;
+                # hand the window up so the model chain switches to the next model.
+                if status_code == 429:
+                    quota_delay_s = self._parse_quota_retry_delay(error_msg)
+                    if quota_delay_s and quota_delay_s >= self.QUOTA_SKIP_MIN_SECONDS:
+                        retry_at = time.time() + quota_delay_s
+                        logger.warning(
+                            "Provider '%s' model '%s' quota exhausted for ~%.1fh "
+                            "- aborting retries, next model",
+                            provider.name,
+                            params.get("model"),
+                            quota_delay_s / 3600,
+                        )
+                        return CallResult(
+                            ok=False,
+                            error=CallError(
+                                error_type="QuotaExhausted",
+                                error=error_msg,
+                                status_code=status_code,
+                                provider=provider.name,
+                                model=params.get("model"),
+                                timestamp=datetime.now(timezone.utc),
+                                quota_retry_at=retry_at,
+                            ),
+                        )
+                    if not quota_delay_s:
+                        retry_at = time.time() + self.RATELIMIT_UNANNOUNCED_SKIP_S
+                        logger.warning(
+                            "Provider '%s' model '%s' rate-limited without an "
+                            "announced window - skipping %.0fmin, next model",
+                            provider.name,
+                            params.get("model"),
+                            self.RATELIMIT_UNANNOUNCED_SKIP_S / 60,
+                        )
+                        return CallResult(
+                            ok=False,
+                            error=CallError(
+                                error_type="RateLimitError",
+                                error=error_msg,
+                                status_code=status_code,
+                                provider=provider.name,
+                                model=params.get("model"),
+                                timestamp=datetime.now(timezone.utc),
+                                quota_retry_at=retry_at,
+                            ),
+                        )
+
+                # Log with appropriate level (error text capped at 200 chars)
+                excerpt = error_msg[:200]
+                if status_code == 401:
+                    logger.error(
+                        f"Provider '{provider.name}' authentication error (401): "
+                        f"Invalid API key (non-retryable, will try next provider)"
+                    )
+                elif status_code == 429:
+                    logger.warning(
+                        f"Provider '{provider.name}' rate limit exceeded (429): {excerpt}"
+                    )
+                elif status_code is not None and 500 <= status_code < 600:
+                    logger.error(
+                        f"Provider '{provider.name}' server error ({status_code}): "
+                        f"{excerpt}"
+                    )
+                else:
+                    logger.error(f"Provider '{provider.name}' error ({error_type}): {excerpt}")
+
+                # If not retryable or last attempt, return error (allows fallback)
+                if not is_retryable or is_last_attempt:
+                    emit_error(self._metrics_hook, provider.name, agent_type, error_type)
+                    return CallResult(
+                        ok=False,
+                        error=CallError(
+                            error_type=error_type,
+                            error=error_msg,
+                            status_code=status_code,
+                            provider=provider.name,
+                            model=params.get("model"),
+                            timestamp=datetime.now(timezone.utc),
+                            retry_attempts=attempt,
+                        ),
+                    )
+
+                # Retry with exponential backoff
+                retry_delay = provider.initial_retry_delay * (2**attempt)
+
+                # Add jitter (±10%) to avoid thundering herd
+                jitter = retry_delay * 0.1 * (2 * random.random() - 1)
+                actual_delay = retry_delay + jitter
+
+                logger.info(
+                    "Retryable error detected for provider '%s': %s. "
+                    "Retrying in %.1fs (attempt %d/%d)",
+                    provider.name,
+                    error_type,
+                    actual_delay,
+                    attempt + 1,
+                    provider.max_retries,
+                )
+                emit_retry(self._metrics_hook, provider.name, agent_type, error_type)
+
+                # Wait before retry
+                await asyncio.sleep(actual_delay)
+
+        # Unreachable for max_retries >= 0 (return inside loop handles all cases);
+        # a negative max_retries skips the ladder entirely and lands here.
+        return CallResult(
+            ok=False,
+            error=CallError(
+                error_type="MaxRetriesExceeded",
+                error="Max retries exceeded",
+                provider=provider.name,
+                model=params.get("model"),
+            ),
+        )
+
+    async def complete(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float,
+        model: str | None = None,
+        agent_type: str = "Unknown",
+        **kwargs: Any,
+    ) -> CallResult:
+        """Call the LLM with provider fallback, limiting and retry logic.
+
+        Tries each provider in order; each provider gets its own retry attempts
+        before falling back. Never raises.
+        """
+        last_error: CallResult | None = None
+
+        for provider in self.providers:
+            logger.debug("Attempting provider '%s'", provider.name)
+            try:
+                result = await self._try_provider(
+                    provider,
+                    messages,
+                    temperature,
+                    model=model,
+                    agent_type=agent_type,
+                    **kwargs,
+                )
+            except Exception as e:  # never-raise guard
+                logger.error(
+                    "Unexpected error while trying provider '%s': %s",
+                    provider.name,
+                    type(e).__name__,
+                    exc_info=True,
+                )
+                result = CallResult(
+                    ok=False,
+                    error=CallError(
+                        error_type=type(e).__name__,
+                        error=str(e),
+                        provider=provider.name,
+                    ),
+                )
+
+            error = result.error
+            if error is not None:
+                last_error = result
+                remaining = len(self.providers) - self.providers.index(provider) - 1
+                if remaining > 0:
+                    fallback_names = [
+                        p.name for p in self.providers[self.providers.index(provider) + 1 :]
+                    ]
+                    logger.warning(
+                        "Provider '%s' failed: %s. Falling back to %s (%d remaining).",
+                        provider.name,
+                        error.error_type,
+                        fallback_names,
+                        remaining,
+                    )
+                else:
+                    logger.error(
+                        "Provider '%s' failed and no more fallback providers available.",
+                        provider.name,
+                    )
+                continue
+
+            logger.info("Provider '%s' succeeded", provider.name)
+            return result
+
+        logger.error("All %d provider(s) failed", len(self.providers))
+        if last_error is not None:
+            return last_error
+        return CallResult(
+            ok=False,
+            error=CallError(
+                error_type="AllProvidersFailed",
+                error="All providers failed",
+            ),
+        )
+
+    async def ping(self) -> PingResult:
+        """Test connectivity with a minimal request.
+
+        Walks the FULL provider x model chain (same order as complete, skipping
+        quota-exhausted models) — a chain where any model answers is healthy.
+        Bypasses limiting to give immediate feedback.
+        """
+        if not self.providers:
+            return PingResult(ok=False, error="No providers configured")
+
+        errors: list[str] = []
+        for provider in self.providers:
+            for model in self._model_chain(provider):
+                key = f"{provider.name}:{model}"
+                until = self._quota_until.get(key, 0)
+                if until > time.time():
+                    errors.append(f"{key}: quota exhausted")
+                    continue
+                start = time.time()
+                try:
+                    client = await self._get_client(provider)
+                    response = await client.chat.completions.create(
+                        model=model,
+                        messages=[{"role": "user", "content": "Respond with OK"}],
+                        max_tokens=3,
+                        temperature=0.0,
+                        timeout=max(60.0, provider.timeout * 0.5),
+                    )
+                    # strict source parity: no `or ""` fallback - a None content
+                    # raises AttributeError here, is caught below, and the walk
+                    # counts this model as a failed probe
+                    content = response.choices[0].message.content
+                    latency_ms = (time.time() - start) * 1000
+                    return PingResult(
+                        ok=True,
+                        provider=provider.name,
+                        model=model,
+                        latency_ms=round(latency_ms, 0),
+                        response=content.strip(),
+                    )
+                except Exception as e:
+                    errors.append(f"{key}: {type(e).__name__}")
+                    continue
+
+        return PingResult(ok=False, error="; ".join(errors[:6]) or "no model answered")
+
+    async def aclose(self) -> None:
+        """Close all cached clients. Per-client failures are swallowed with a warning."""
+        for name, client in self._clients.items():
+            try:
+                await client.close()
+            except Exception:
+                logger.warning(
+                    "Failed to close client for provider '%s'", name, exc_info=True
+                )
+        for name, http_client in self._http_clients.items():
+            try:
+                await http_client.aclose()
+            except Exception:
+                logger.warning(
+                    "Failed to close HTTP client for provider '%s'", name, exc_info=True
+                )
+        self._clients.clear()
+        self._http_clients.clear()
+
+    @property
+    def time_since_last_call(self) -> float:
+        """Seconds elapsed since the last call across all rate limiters."""
+        rate_limiters = [
+            rl for rl in self._limiters.values() if isinstance(rl, AsyncRateLimiter)
+        ]
+        if not rate_limiters:
+            return 0.0
+        return max(rl.time_since_last_call for rl in rate_limiters)
+
+    @property
+    def is_ready(self) -> bool:
+        """True if any rate limiter is ready (semaphores are always ready)."""
+        rate_limiters = [
+            rl for rl in self._limiters.values() if isinstance(rl, AsyncRateLimiter)
+        ]
+        if not rate_limiters:
+            return True  # Semaphores are always "ready" (they just queue)
+        return any(rl.is_ready for rl in rate_limiters)
