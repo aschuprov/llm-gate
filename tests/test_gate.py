@@ -37,6 +37,19 @@ class TestConstructorValidation:
         with pytest.raises(ValueError, match="max_concurrent"):
             LLMGate(providers=[provider])
 
+    def test_negative_cooldown_fields_raise_value_error(self, make_provider):
+        for f_name in (
+            "terminal_cooldown_s",
+            "unavailable_cooldown_s",
+            "unannounced_rate_limit_cooldown_s",
+        ):
+            provider = make_provider("p1", **{f_name: -1})
+            with pytest.raises(ValueError, match=f_name) as excinfo:
+                LLMGate(providers=[provider])
+            message = str(excinfo.value)
+            assert "p1" in message
+            assert "-1" in message
+
     def test_blank_transport_name_raises_value_error(self, make_provider, make_transport):
         provider = make_provider("p1")
         for name in ("", "   "):

@@ -58,11 +58,6 @@ class LLMGate:
     # model quota-exhausted (skipped until the window expires) instead of retrying
     QUOTA_SKIP_MIN_SECONDS = 900
 
-    # a 429 WITHOUT an announced retry window (openrouter :free tier) is still
-    # a rate limit: re-probing via the generic 30-min cooldown burned ~390
-    # doomed ~10s calls/day per model (2026-11-01 churn audit). Skip 1h.
-    RATELIMIT_UNANNOUNCED_SKIP_S = 3600
-
     @staticmethod
     def _parse_quota_retry_delay(error_message: str) -> float | None:
         """Extract the announced retry delay (seconds) from a 429 body.
@@ -132,9 +127,9 @@ class LLMGate:
 
         Raises:
             ValueError: On duplicate provider names, blank provider name,
-                negative rate_limit_interval, max_concurrent < 1, blank
-                transport name, duplicate transport names, or a provider
-                referencing an unknown transport.
+                negative rate_limit_interval, max_concurrent < 1, negative
+                cooldown fields, blank transport name, duplicate transport
+                names, or a provider referencing an unknown transport.
         """
         names = [p.name for p in providers]
         for name in names:
@@ -154,6 +149,17 @@ class LLMGate:
                     f"max_concurrent must be >= 1 for provider '{provider.name}', "
                     f"got {provider.max_concurrent}"
                 )
+            for f_name in (
+                "terminal_cooldown_s",
+                "unavailable_cooldown_s",
+                "unannounced_rate_limit_cooldown_s",
+            ):
+                value = getattr(provider, f_name)
+                if value < 0:
+                    raise ValueError(
+                        f"{f_name} must be non-negative for provider "
+                        f"'{provider.name}', got {value}"
+                    )
 
         if transports is None:
             transports = []
@@ -388,15 +394,23 @@ class LLMGate:
                     if error.status_code in (403, 404):
                         # dead catalog entry (e.g. 404 gemini-2.5-*): skip for
                         # hours instead of re-probing it on every call
-                        self._quota_until[key] = time.time() + 6 * 3600
-                        logger.warning("%s permanently unavailable - skipping 6h", key)
+                        self._quota_until[key] = time.time() + provider.unavailable_cooldown_s
+                        logger.warning(
+                            "%s permanently unavailable - skipping %.0fmin",
+                            key,
+                            provider.unavailable_cooldown_s / 60,
+                        )
                     else:
                         # terminal failure after retries (timeout/5xx/conn): cool
                         # the model down for 30 min. Without this, a dead
                         # 12-model chain re-walks on EVERY call, burning the task
                         # timeout before the chain ever reaches the next provider.
-                        self._quota_until[key] = time.time() + 1800
-                        logger.info("%s failed after retries - cooling down 30min", key)
+                        self._quota_until[key] = time.time() + provider.terminal_cooldown_s
+                        logger.info(
+                            "%s failed after retries - cooling down %.0fmin",
+                            key,
+                            provider.terminal_cooldown_s / 60,
+                        )
                     emit_stats(
                         self._stats_hook,
                         CallAttemptEvent(
@@ -501,7 +515,11 @@ class LLMGate:
                 # hand the window up so the model chain switches to the next model.
                 if status_code == 429:
                     quota_delay_s = self._parse_quota_retry_delay(error_msg)
-                    if quota_delay_s and quota_delay_s >= self.QUOTA_SKIP_MIN_SECONDS:
+                    if (
+                        provider.honour_announced_quota
+                        and quota_delay_s
+                        and quota_delay_s >= self.QUOTA_SKIP_MIN_SECONDS
+                    ):
                         retry_at = time.time() + quota_delay_s
                         logger.warning(
                             "Provider '%s' model '%s' quota exhausted for ~%.1fh "
@@ -523,13 +541,15 @@ class LLMGate:
                             ),
                         )
                     if not quota_delay_s:
-                        retry_at = time.time() + self.RATELIMIT_UNANNOUNCED_SKIP_S
+                        retry_at = (
+                            time.time() + provider.unannounced_rate_limit_cooldown_s
+                        )
                         logger.warning(
                             "Provider '%s' model '%s' rate-limited without an "
                             "announced window - skipping %.0fmin, next model",
                             provider.name,
                             params.get("model"),
-                            self.RATELIMIT_UNANNOUNCED_SKIP_S / 60,
+                            provider.unannounced_rate_limit_cooldown_s / 60,
                         )
                         return CallResult(
                             ok=False,
@@ -735,6 +755,14 @@ class LLMGate:
                     continue
 
         return PingResult(ok=False, error="; ".join(errors[:6]) or "no model answered")
+
+    def reset_cooldowns(self) -> None:
+        """Clear all in-memory cooldown/quota-skip windows.
+
+        Model affinity (the last-good model per provider) is a different concern
+        and is deliberately kept.
+        """
+        self._quota_until.clear()
 
     async def aclose(self) -> None:
         """Close all cached clients. Per-client failures are swallowed with a warning."""

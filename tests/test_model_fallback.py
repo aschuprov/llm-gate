@@ -1,10 +1,11 @@
-"""Model-fallback and quota-semantics tests for LLMGate (B1-B7, B11, B12, B14).
+"""Model-fallback and quota-semantics tests for LLMGate (B1-B7, B11, B12, B14, B31).
 
 Covers: quota-retry-delay parsing, the per-provider model chain walk (quota-exhausted
 model skipped until its window expires), model affinity, explicit model pinning,
 dead-catalog (403/404) and terminal-failure cooldowns, announced vs unannounced 429
 decision path (error sites 1-2), limiter scope across the retry ladder, and ping()'s
-full-chain walk.
+full-chain walk. The configurable per-provider cooldown windows (custom values, 0
+disabling, honour_announced_quota=False normal-ladder routing) and reset_cooldowns().
 """
 
 import asyncio
@@ -199,6 +200,147 @@ async def test_terminal_failure_cools_model_down_30min(make_provider, fake_clien
 
     await gate.complete(messages=MESSAGES, temperature=0.0)
     assert _models_called(client) == ["primary", "second", "second"]  # cooled down
+
+
+# ---------------------------------------------------------------------------
+# configurable cooldown windows + reset (B31)
+# ---------------------------------------------------------------------------
+
+async def test_custom_terminal_cooldown_field_used(make_provider, fake_client, timeout_error):
+    gate, client = _google_gate(make_provider, fake_client, terminal_cooldown_s=120.0)
+    good = client.chat.completions.create.return_value
+    client.chat.completions.create.side_effect = [timeout_error(), good, good]
+
+    first = await gate.complete(messages=MESSAGES, temperature=0.0)
+
+    assert first.ok is True
+    assert _models_called(client) == ["primary", "second"]
+    now = time.time()
+    assert now < gate._quota_until["google:primary"] <= now + 125
+
+
+async def test_custom_unavailable_cooldown_field_used(make_provider, fake_client, openai_error):
+    for status in (403, 404):
+        gate, client = _google_gate(
+            make_provider, fake_client, unavailable_cooldown_s=600.0
+        )
+        good = client.chat.completions.create.return_value
+        client.chat.completions.create.side_effect = [
+            openai_error(status, "model not found"), good,
+        ]
+
+        result = await gate.complete(messages=MESSAGES, temperature=0.0)
+
+        assert result.ok is True
+        assert _models_called(client) == ["primary", "second"]
+        now = time.time()
+        assert now < gate._quota_until["google:primary"] <= now + 605
+
+
+async def test_custom_unannounced_rate_limit_cooldown_field_used(
+    make_provider, fake_client, openai_error
+):
+    provider = make_provider(
+        "google", max_retries=2, unannounced_rate_limit_cooldown_s=300.0
+    )
+    gate = LLMGate(providers=[provider])
+    client = fake_client("ok")
+    client.chat.completions.create.side_effect = openai_error(
+        429, "429 upstream rate limited, no window announced"
+    )
+    gate._clients["google"] = client
+
+    result = await gate.complete(messages=MESSAGES, temperature=0.0)
+
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.error_type == "RateLimitError"
+    now = time.time()
+    assert result.error.quota_retry_at is not None
+    assert now < result.error.quota_retry_at <= now + 305
+    assert now < gate._quota_until["google:m1"] <= now + 305
+
+
+async def test_honour_announced_quota_false_runs_normal_ladder(
+    make_provider, fake_client, openai_error
+):
+    gate, client = _google_gate(
+        make_provider,
+        fake_client,
+        fallback_models=["second"],
+        max_retries=2,
+        initial_retry_delay=0.03,
+        honour_announced_quota=False,
+    )
+    client.chat.completions.create.side_effect = openai_error(429, ANNOUNCED_429)
+
+    result = await gate.complete(messages=MESSAGES, temperature=0.0)
+
+    assert result.ok is False
+    assert result.error is not None
+    # normal ladder ran on BOTH models: 3 attempts each, no skip state
+    assert _models_called(client) == ["primary"] * 3 + ["second"] * 3
+    assert result.error.quota_retry_at is None
+    now = time.time()
+    for until in gate._quota_until.values():
+        # terminal-sized cooldown, never the ~39000 s announced window
+        assert until <= now + 2000
+
+
+async def test_zero_cooldown_retried_on_next_complete(
+    make_provider, fake_client, openai_error, timeout_error
+):
+    cases = [
+        ("terminal", dict(terminal_cooldown_s=0.0), lambda: timeout_error()),
+        ("unavailable", dict(unavailable_cooldown_s=0.0), lambda: openai_error(404, "gone")),
+    ]
+    for _label, provider_kwargs, failure in cases:
+        gate, client = _google_gate(make_provider, fake_client, **provider_kwargs)
+        good = client.chat.completions.create.return_value
+        client.chat.completions.create.side_effect = [
+            failure(), good, failure(), good,
+        ]
+
+        first = await gate.complete(messages=MESSAGES, temperature=0.0)
+        assert first.ok is True
+        assert _models_called(client) == ["primary", "second"]  # chain moved on
+
+        # second call: affinity "second" fails the same way, then PRIMARY is
+        # re-attempted — the zero cooldown did not skip it
+        second = await gate.complete(messages=MESSAGES, temperature=0.0)
+        assert second.ok is True
+        assert second.model == "primary"
+        assert _models_called(client) == ["primary", "second", "second", "primary"]
+
+
+async def test_reset_cooldowns_clears_quota_skip_keeps_affinity(
+    make_provider, fake_client, openai_error
+):
+    gate, client = _google_gate(make_provider, fake_client)
+    good = client.chat.completions.create.return_value
+    client.chat.completions.create.side_effect = [
+        openai_error(403, "forbidden"),  # call 1: primary dead-catalog
+        good,  # call 1: second ok
+        openai_error(403, "forbidden"),  # call 2: second (affinity) fails
+        good,  # call 2: primary ok — no longer skipped
+    ]
+
+    first = await gate.complete(messages=MESSAGES, temperature=0.0)
+    assert first.ok is True
+    assert _models_called(client) == ["primary", "second"]
+    assert gate._quota_until  # 403 cooldown recorded
+    assert gate._model_affinity == {"google": "second"}
+
+    gate.reset_cooldowns()
+
+    assert gate._quota_until == {}
+    assert gate._model_affinity == {"google": "second"}
+
+    second = await gate.complete(messages=MESSAGES, temperature=0.0)
+    assert second.ok is True
+    assert second.model == "primary"
+    # affinity leads the chain; the cleared cooldown lets the walk reach primary
+    assert _models_called(client) == ["primary", "second", "second", "primary"]
 
 
 # ---------------------------------------------------------------------------

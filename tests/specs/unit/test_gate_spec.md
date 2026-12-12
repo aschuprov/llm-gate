@@ -15,7 +15,7 @@ fallback, ping, concurrency limiters, lifecycle (aclose) and never-raise guards.
   construction is pinned by patching BOTH `llm_gate.gate.AsyncOpenAI` and
   `llm_gate.gate.httpx.AsyncClient`; the autouse guard blocks both; an inner patch
   inside the test body wins.
-- 73 tests (39 ported + 34 new). No parametrize — multi-case checks loop inside a test.
+- 74 tests (39 ported + 35 new). No parametrize — multi-case checks loop inside a test.
 
 ## Preconditions
 
@@ -44,6 +44,12 @@ fallback, ping, concurrency limiters, lifecycle (aclose) and never-raise guards.
 #### test_max_concurrent_below_one_raises_value_error
 - **Given** `max_concurrent=0`
 - **When** constructed → `ValueError` (Semaphore(0) would deadlock).
+
+#### test_negative_cooldown_fields_raise_value_error
+- **Given** a provider with one of `terminal_cooldown_s` /
+  `unavailable_cooldown_s` / `unannounced_rate_limit_cooldown_s` set to `-1`
+  (loop over the three fields inside the test)
+- **When** constructed → `ValueError` naming BOTH the field and the provider.
 
 #### test_blank_transport_name_raises_value_error
 - **Given** transports named `""` and `"  "` (loop inside the test)
@@ -456,6 +462,7 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
 | TestConcurrencyLimiter (6) | ported, async-native rewrite (executor patches deleted) |
 | TestConstructorValidation (4), TestClientConstruction (2 + 2 rewritten below), TestResponseValidation (3), permanent-4xx + unknown-warning (2), TestProviderInit (2), TestLifecycle (3), TestGuards (3) | new |
 | TestConstructorValidation transport additions (4), TestTransportConstruction (8), test_aclose_closes_owned_httpx_clients | new (T2) |
+| test_negative_cooldown_fields_raise_value_error | new (0.3.0 cooldown config) |
 
 T2 rewrites (semantics changes, provenance retained):
 - test_http_transport_passes_proxy_and_never_trusts_env — rewritten from

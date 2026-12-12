@@ -9,12 +9,16 @@ model pinning, dead-catalog (403/404) and terminal-failure cooldowns, announced 
 unannounced 429 decision path, limiter scope across the retry ladder, and ping()'s
 full-chain walk. Covers error sites 1 (429 announced >= 900s → "QuotaExhausted") and
 2 (429 unannounced → "RateLimitError" + 1h skip), completing the §1.8 inventory.
+Also pins the 0.3.0 per-provider cooldown configuration: custom windows for all
+three failure cooldowns, `0` disabling a cooldown until the next `complete()`,
+`honour_announced_quota=False` routing announced 429s through the normal retry
+ladder, and `reset_cooldowns()`.
 
 ## Scope
 
 - Module under test: `llm_gate.gate.LLMGate` (static parser `_parse_quota_retry_delay`,
   `complete()`, `ping()`, internal `_execute_call` for the direct unannounced-429 port).
-- 26 tests (13 ported + 13 new): 4 parser (module-level, sync), 5 quota semantics +
+- 32 tests (13 ported + 19 new): 4 parser (module-level, sync), 11 quota semantics +
   10 chain walk (module-level, async), `TestLimiterScope` (2), `TestPingChain` (5).
   No parametrize — multi-case checks loop inside a single test.
 - Chain-walk providers are named "google" with model "primary" and fallbacks
@@ -26,8 +30,9 @@ full-chain walk. Covers error sites 1 (429 announced >= 900s → "QuotaExhausted
 - Package installed editable; asyncio_mode=auto; conftest fixtures `make_provider`,
   `fake_client`, `openai_error`, `timeout_error`, `conn_error`, `no_real_clients`.
 - Determinism: every test's total sleep < 0.35 s; cooldown windows asserted as RANGES
-  captured immediately before the assert — quota (now, now+delay+5]; 6h > now+5*3600;
-  30min > now+25*60; unannounced <= now+3605; announced full-path window
+  captured immediately before the assert — quota (now, now+delay+5];
+  360min > now+5*3600; 30min > now+25*60; unannounced <= now+3605; custom windows
+  (now, now+custom+5]; announced full-path window
   (now+39000, now+39200] for a 39064 s delay.
 - `openai_error(429, message)` yields `RateLimitError` whose `str(e)` carries the
   message verbatim (verified: the parser runs on `str(e)`).
@@ -89,6 +94,59 @@ full-chain walk. Covers error sites 1 (429 announced >= 900s → "QuotaExhausted
 - **Given** "primary" raises `APITimeoutError` (`max_retries=0` → terminal), "second" ok
 - **Then** first complete() ok with models ["primary", "second"],
   `_quota_until["google:primary"] > now + 25*60`; second complete() → ["second"] only.
+
+### Configurable cooldown windows (B31) — module level
+
+#### test_custom_terminal_cooldown_field_used (new)
+- **Given** provider with `terminal_cooldown_s=120`; "primary" raises
+  `APITimeoutError` (`max_retries=0` → terminal), "second" ok
+- **When** `complete()` runs
+- **Then** ok from "second", models ["primary", "second"],
+  `_quota_until["google:primary"]` in (now, now+125] — the provider field, not the
+  1800 s default, sets the window.
+
+#### test_custom_unavailable_cooldown_field_used (new — loops 403 AND 404)
+- For status in (403, 404): provider with `unavailable_cooldown_s=600`; "primary"
+  raises that status, "second" ok
+- **Then** ok with models ["primary", "second"],
+  `_quota_until["google:primary"]` in (now, now+605] for BOTH looped statuses.
+
+#### test_custom_unannounced_rate_limit_cooldown_field_used (new)
+- **Given** a single-model provider with
+  `unannounced_rate_limit_cooldown_s=300` whose create raises 429 WITHOUT a
+  parseable window (`max_retries=2`)
+- **When** `complete()` runs
+- **Then** ok=False, `error.error_type == "RateLimitError"`, and BOTH
+  `error.quota_retry_at` and `_quota_until["google:m1"]` in (now, now+305].
+
+#### test_honour_announced_quota_false_runs_normal_ladder (new)
+- **Given** provider with `honour_announced_quota=False`, `max_retries=2`, backoff
+  0.03; create ALWAYS raises 429 announcing 39064 s (for both "primary" and
+  "second")
+- **When** `complete()` runs
+- **Then** each model consumed THREE create calls (normal retry ladder — no
+  skip state), models ["primary"]*3 + ["second"]*3, final `error.quota_retry_at
+  is None`, and every `_quota_until` entry <= now+2000 (terminal-sized 30-min
+  cooldown, NOT the ~39000 s announced window).
+
+#### test_zero_cooldown_retried_on_next_complete (new — loops terminal=0 via
+timeout AND unavailable=0 via 404)
+- For each case: provider with that cooldown field = 0; call 1 = "primary" fails,
+  "second" succeeds (chain moved on, cooldown 0 written); call 2 = "second"
+  (affinity) fails the same way, then "primary" is RE-attempted and succeeds
+- **Then** models ["primary", "second", "second", "primary"] and the second result
+  `model == "primary"` — a zero cooldown still moves the chain within the SAME
+  call; only the NEXT `complete()` re-attempts the failed model (a default-sized
+  window would still skip it).
+
+#### test_reset_cooldowns_clears_quota_skip_keeps_affinity (new)
+- **Given** call 1: "primary" 403 (dead-catalog cooldown) then "second" ok →
+  `_quota_until["google:primary"]` set, `_model_affinity["google"] == "second"`
+- **When** `reset_cooldowns()` is called, then `complete()` runs with "second"
+  failing 403 and "primary" succeeding
+- **Then** after reset `_quota_until == {}` while `_model_affinity` still maps
+  google → second; models ["primary", "second", "second", "primary"] — affinity
+  leads the chain and the cleared cooldown lets the walk reach "primary" again.
 
 ### Chain walk (B1-B3) — module level
 
@@ -193,11 +251,22 @@ test_ping_falls_through_to_working_model)
 ## Invariants
 
 - 429 decision path (checked BEFORE retryability): announced >= 900 s → site 1
-  "QuotaExhausted" + window, ladder aborted at one attempt; unannounced (incl. 0 s /
-  "PT") → site 2 "RateLimitError" + now+3600; announced < 900 s → normal retry ladder.
+  "QuotaExhausted" + window, ladder aborted at one attempt — only while
+  `honour_announced_quota=True` (the default); with `honour_announced_quota=False`
+  announced windows fall through BOTH 429 sub-branches into the normal retry ladder,
+  the final error carries NO `quota_retry_at`, and the generic terminal cooldown
+  applies instead. Unannounced (incl. 0 s / "PT") → site 2 "RateLimitError" +
+  `unannounced_rate_limit_cooldown_s` (default 3600 s) regardless of
+  `honour_announced_quota`; announced < 900 s → normal retry ladder.
 - Cooldown store `_quota_until` is in-memory, keyed "provider:model"; skips happen in
   both `complete()` chain walks and `ping()` walks, and emit NO hook event.
-- Failure cooldowns: quota → announced window; 403/404 → 6 h; other terminal → 30 min.
+- Failure cooldowns are per-provider `ProviderConfig` fields with 0.2.0 defaults:
+  403/404 → `unavailable_cooldown_s` (21600 s / 360 min); other terminal →
+  `terminal_cooldown_s` (1800 s / 30 min); quota → the announced window itself.
+  `0` disables a cooldown: the chain still moves on within the SAME call, and only
+  the NEXT `complete()` re-attempts the failed model.
+- `reset_cooldowns()` clears `_quota_until` entirely and leaves `_model_affinity`
+  untouched (last-good model is a different concern).
 - Success on any model sets `_model_affinity[provider]` — including pinned-model
   success; affinity leads the next chain, deduplicated.
 - Limiter (rate limiter or semaphore) is held across the WHOLE retry ladder per
@@ -213,6 +282,11 @@ test_ping_falls_through_to_working_model)
   client); pinned+cooled behaves identically.
 - Same model name under different providers: a cooldown on one never blocks the other.
 - Error report in ping caps at 6 joined entries while the walk itself is uncapped.
+- A zero cooldown field (`0`) is legal (constructor rejects only NEGATIVE values) and
+  still moves the chain within the same call — only the next `complete()` re-attempts.
+- `honour_announced_quota=False` with an announced window ≥ 900 s: the model burns its
+  full retry ladder in-call (3 attempts at `max_retries=2`), then the terminal
+  cooldown — never the announced window — lands in `_quota_until`.
 
 ## Provenance
 
@@ -225,6 +299,7 @@ test_ping_falls_through_to_working_model)
 | test_parse_retry_delay_decimal_seconds, announced-429 full path + below-threshold, pinned/cooled + pinned-affinity + key isolation | new |
 | TestLimiterScope (2) | new (B11 pin: the P2 structure 362-365 kept retries inside the limiter block) |
 | TestPingChain (5) | new (first test rewrites the source's mislabeled test_ping_falls_through_to_working_model as a real ping() walk) |
+| Configurable cooldown windows (6) | new (0.3.0 B31: per-provider cooldown fields, honour_announced_quota, reset_cooldowns) |
 
 Source suite reconciliation (16 tests): 13 ported + 1 relocated (call-stats recording →
 tests/test_hooks.py) + 1 rewritten as TestPingChain walk test + 1 dropped

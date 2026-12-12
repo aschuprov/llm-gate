@@ -111,6 +111,38 @@ def test_providers_from_dicts_optional_defaults() -> None:
     assert first.extra_headers is not second.extra_headers
 
 
+def test_provider_config_cooldown_defaults() -> None:
+    """Cooldown fields default to the pre-0.3.0 hard-coded windows."""
+    provider = ProviderConfig(
+        name="test",
+        api_base_url="https://test.api/v1",
+        model="gpt-3.5-turbo",
+        api_key_env="TEST_API_KEY",
+    )
+
+    assert provider.terminal_cooldown_s == 1800.0
+    assert provider.unavailable_cooldown_s == 21600.0
+    assert provider.unannounced_rate_limit_cooldown_s == 3600.0
+    assert provider.honour_announced_quota is True
+
+
+def test_providers_from_dicts_accepts_cooldown_keys() -> None:
+    entry = {
+        **REQUIRED_ONLY,
+        "terminal_cooldown_s": 60.0,
+        "unavailable_cooldown_s": 120.0,
+        "unannounced_rate_limit_cooldown_s": 30.0,
+        "honour_announced_quota": False,
+    }
+
+    (provider,) = providers_from_dicts([entry])
+
+    assert provider.terminal_cooldown_s == 60.0
+    assert provider.unavailable_cooldown_s == 120.0
+    assert provider.unannounced_rate_limit_cooldown_s == 30.0
+    assert provider.honour_announced_quota is False
+
+
 def test_providers_from_dicts_unknown_key_raises() -> None:
     entry = dict(REQUIRED_ONLY, timout=300.0)
 

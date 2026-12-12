@@ -43,6 +43,17 @@ llm:
       #   - gpt-4o                     # primary is unavailable or quota-bound
       # extra_headers:                 # sent with every request
       #   X-Custom-Header: value
+      # terminal_cooldown_s: 1800.0    # seconds a model is skipped after failing
+                                       # its whole retry ladder; 0 = re-probe
+                                       # every call — more doomed requests
+                                       # against a dead model
+      # unavailable_cooldown_s: 21600.0   # skip window for a 403/404 dead
+                                       # catalog entry; 0 = same trade-off
+      # unannounced_rate_limit_cooldown_s: 3600.0   # skip window for a 429
+                                       # without an announced retry delay;
+                                       # 0 = same trade-off
+      # honour_announced_quota: true   # false → announced 429 windows are
+                                       # retried in-call instead of skipped
 
     - name: backup                     # second tier of the chain: used when
       api_base_url: https://backup.example.invalid/v1   # every primary model

@@ -26,6 +26,12 @@ class ProviderConfig:
     max_concurrent: int | None = None
     # Name of a TransportConfig to route this provider through; None → direct egress
     transport: str | None = None
+    # Cooldown seconds written on failure paths; 0 disables that cooldown
+    terminal_cooldown_s: float = 1800.0        # terminal failure after full ladder
+    unavailable_cooldown_s: float = 21600.0    # 403/404 dead catalog entry
+    unannounced_rate_limit_cooldown_s: float = 3600.0  # 429 without a window
+    # False → announced 429 retry windows use the normal retry ladder, no skip state
+    honour_announced_quota: bool = True
     # Same-class models to switch to when the primary is unavailable or its
     # daily quota is exhausted
     fallback_models: list[str] = field(default_factory=list[str])
