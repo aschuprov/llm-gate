@@ -10,6 +10,7 @@ CallResult(ok=False, ...).
 
 import asyncio
 import logging
+import os
 import random
 import re
 import time
@@ -763,6 +764,76 @@ class LLMGate:
         and is deliberately kept.
         """
         self._quota_until.clear()
+
+    def validate(self) -> list[str]:
+        """Cheap no-network configuration preflight; empty list = no problems.
+
+        Pass 1 walks providers in config order (API key env resolution; a
+        referenced http/socks5 transport resolving a non-empty URL). Pass 2
+        walks ALL registered transports in config order (known type; 'direct'
+        carries no url fields; http/socks5 carry exactly one of url/url_env —
+        the ctor does not re-validate transport shape, so hand-built configs
+        are caught here). Reads the environment but never writes it, builds no
+        clients, touches no network. Constructor-raised concerns (blank or
+        duplicate names, unknown transport references) raise before this can
+        run and are out of scope.
+        """
+        problems: list[str] = []
+        seen: set[str] = set()
+
+        def add(msg: str) -> None:
+            if msg not in seen:
+                seen.add(msg)
+                problems.append(msg)
+
+        for provider in self.providers:
+            if not os.environ.get(provider.api_key_env):
+                add(
+                    f"provider '{provider.name}': environment variable "
+                    f"'{provider.api_key_env}' is not set"
+                )
+            transport = (
+                self._transports[provider.transport]
+                if provider.transport is not None
+                else None
+            )
+            if (
+                transport is not None
+                and transport.type in ("http", "socks5")
+                and not transport.get_url()
+            ):
+                # keyed on the transport, not the provider: a transport shared
+                # by several providers reports its problem once (first pass)
+                if transport.url_env:
+                    add(
+                        f"transport '{transport.name}': environment variable "
+                        f"'{transport.url_env}' is not set"
+                    )
+                else:
+                    add(f"transport '{transport.name}': no usable URL")
+
+        for transport in self._transports.values():
+            if transport.type not in ("direct", "http", "socks5"):
+                add(f"transport '{transport.name}': unknown type '{transport.type}'")
+            elif transport.type == "direct":
+                if transport.url or transport.url_env:
+                    add(
+                        f"transport '{transport.name}': type 'direct' must not "
+                        f"set url or url_env"
+                    )
+            else:
+                has_url, has_env = bool(transport.url), bool(transport.url_env)
+                if has_url and has_env:
+                    add(
+                        f"transport '{transport.name}': exactly one of "
+                        f"url/url_env required, got both"
+                    )
+                elif not has_url and not has_env:
+                    add(
+                        f"transport '{transport.name}': exactly one of "
+                        f"url/url_env required, got neither"
+                    )
+        return problems
 
     async def aclose(self) -> None:
         """Close all cached clients. Per-client failures are swallowed with a warning."""
