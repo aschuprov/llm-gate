@@ -2,16 +2,17 @@
 
 ## Purpose
 
-Pin `llm_gate.config`: the `ProviderConfig` dataclass (attributes, env-based API key
-lookup) and `providers_from_dicts()` strict parsing (happy path, optional defaults,
-unknown-key rejection, missing-required-key rejection).
+Pin `llm_gate.config`: the connection-only `ProviderConfig` dataclass
+(attributes, env-based API key lookup, cooldown defaults),
+`providers_from_dicts()` strict parsing, the frozen `ModelRoute` value type,
+and `models_from_list()` ordered priority parsing.
 
 ## Scope
 
 - Module under test: `llm_gate.config`.
 - Pure sync tests — env access via `monkeypatch` only, no network, no filesystem.
-- 10 tests. No parametrize — the missing-required-key test loops the 4 required keys
-  inside a single test body.
+- No parametrize — the missing-required-key, bad-shape, and removed-key checks
+  loop their cases inside one test body.
 
 ## Preconditions
 
@@ -22,120 +23,159 @@ unknown-key rejection, missing-required-key rejection).
 
 #### test_provider_config_attributes
 
-- **Given** a `ProviderConfig` constructed with explicit values for the 8 core fields
-  (name, api_base_url, model, api_key_env, timeout, max_retries, initial_retry_delay,
-  rate_limit_interval)
+- **Given** a `ProviderConfig` constructed with explicit connection fields
+  (name, api_base_url, api_key_env, timeout, max_retries,
+  initial_retry_delay, rate_limit_interval)
 - **When** attributes are read
 - **Then** each attribute equals the value passed in.
 
 #### test_get_api_key_from_env
 
-- **Given** env var `TEST_PROVIDER_KEY=secret-key-123` (set via monkeypatch) and a
-  provider with `api_key_env="TEST_PROVIDER_KEY"`
+- **Given** env var `TEST_PROVIDER_KEY=secret-key-123` and a provider with
+  `api_key_env="TEST_PROVIDER_KEY"`
 - **When** `get_api_key()` is called
 - **Then** it returns `"secret-key-123"`.
 
 #### test_get_api_key_returns_none_when_not_set
 
-- **Given** a provider with `api_key_env="NONEXISTENT_KEY"` and that variable absent
-  from the environment (monkeypatch-delenv'd with `raising=False`)
+- **Given** a provider with `api_key_env="NONEXISTENT_KEY"` and that variable
+  absent from the environment
 - **When** `get_api_key()` is called
 - **Then** it returns `None`.
 
 #### test_providers_from_dicts_happy_path
 
-- **Given** a raw list of two dicts — one specifying all 16 allowed keys (the 0.2.0
-  swap: `transport: "relay"` where `proxy` used to be), one specifying
-  only the 4 required keys
+- **Given** a raw list of two dicts — one with every allowed key (including
+  `provider_cooldown_s`), one with only the 3 required keys
 - **When** `providers_from_dicts(raw)` is called
-- **Then** it returns 2 `ProviderConfig` instances in input order; the first compares
-  equal (field-for-field, lists/dicts by value) to `ProviderConfig(**full_dict)`.
+- **Then** it returns 2 `ProviderConfig` instances in input order; the first
+  compares equal to `ProviderConfig(**full_dict)`.
 
 #### test_providers_from_dicts_optional_defaults
 
-- **Given** a raw dict with only the 4 required keys
+- **Given** a raw dict with only the 3 required keys
 - **When** parsed into a `ProviderConfig`
-- **Then** defaults are `timeout=60.0`, `max_retries=2`, `initial_retry_delay=5.0`,
-  `rate_limit_interval=0.0`, `max_concurrent=None`, `transport=None`, `fallback_models=[]`,
+- **Then** defaults are `timeout=60.0`, `max_retries=2`,
+  `initial_retry_delay=5.0`, `rate_limit_interval=0.0`,
+  `max_concurrent=None`, `transport=None`, `provider_cooldown_s=300.0`,
   `extra_headers={}`.
 - **And** parsing two such dicts yields independent mutable defaults
-  (`fallback_models` / `extra_headers` are not shared between instances).
+  (`extra_headers` is not shared).
 
 #### test_provider_config_cooldown_defaults
 
-- **Given** a `ProviderConfig` constructed with only the 4 required keys
+- **Given** a `ProviderConfig` constructed with only the 3 required keys
 - **When** the cooldown fields are read
 - **Then** defaults are `terminal_cooldown_s=1800.0`,
-  `unavailable_cooldown_s=21600.0`, `unannounced_rate_limit_cooldown_s=3600.0`,
-  `honour_announced_quota=True` (the 0.2.0 hard-coded windows, now per-provider
-  fields).
+  `unavailable_cooldown_s=21600.0`,
+  `unannounced_rate_limit_cooldown_s=3600.0`,
+  `provider_cooldown_s=300.0`, `honour_announced_quota=True`.
 
 #### test_providers_from_dicts_accepts_cooldown_keys
 
-- **Given** a raw dict specifying all four cooldown keys with non-default values
-  (`terminal_cooldown_s`, `unavailable_cooldown_s`,
-  `unannounced_rate_limit_cooldown_s`, `honour_announced_quota=False`)
+- **Given** a raw dict specifying all five cooldown keys with non-default
+  values
 - **When** `providers_from_dicts([entry])` is called
-- **Then** the returned `ProviderConfig` carries exactly those values (strict
-  parsing accepts the new keys; full round-trip).
+- **Then** the returned `ProviderConfig` carries exactly those values.
 
 #### test_providers_from_dicts_unknown_key_raises
 
-- **Given** a raw dict containing an unknown key (e.g. a `timout` typo)
+- **Given** a raw dict containing an unknown key (`timout`)
 - **When** `providers_from_dicts([entry])` is called
-- **Then** `ValueError` is raised whose message names the unknown key AND the allowed
-  key set (message contains the unknown key plus each allowed key name).
+- **Then** `ValueError` names the unknown key AND the allowed key set.
 
 #### test_providers_from_dicts_removed_proxy_key_raises
 
-- **Given** the full dict plus a `proxy` key (the field removed in the 0.2.0
-  transport swap)
+- **Given** the full dict plus a `proxy` key
 - **When** `providers_from_dicts([entry])` is called
-- **Then** `ValueError` is raised whose message contains "proxy" and the allowed
-  key set (removal regression pin).
+- **Then** `ValueError` contains "proxy" and the allowed key set.
 
 #### test_providers_from_dicts_missing_required_key_raises
 
-- **Given** the 4 minimal-entry variants, each with exactly one required key removed
-- **When** `providers_from_dicts([entry])` is called for each variant (loop inside the
-  test)
-- **Then** each call raises `ValueError` naming the missing key; when the entry still
-  carries its `name`, the message names that provider as well.
+- **Given** the 3 minimal-entry variants, each missing one required key
+- **When** `providers_from_dicts([entry])` is called per variant (loop inside
+  the test)
+- **Then** each call raises `ValueError` naming the missing key; when the
+  entry still carries its `name`, the message names that provider too.
+
+#### test_providers_from_dicts_rejects_colon_in_name
+
+- **Given** a provider entry with `name: "gateway:primary"`
+- **When** parsed
+- **Then** `ValueError` names the provider and explains that model routes use
+  `'<provider>:<model>'` syntax.
+
+#### test_providers_from_dicts_model_key_migration_hint
+
+- **Given** provider entries carrying the removed `model` or
+  `fallback_models` keys (loop inside the test)
+- **When** parsed
+- **Then** `ValueError` names the removed key and points at the top-level
+  `llm.models` list with `'<provider>:<model>'` entries.
+
+#### test_model_route_is_frozen_and_str
+
+- **Given** `ModelRoute(provider="p1", model="gpt:4")`
+- **When** an attribute is assigned and `str()` is called
+- **Then** assignment raises `FrozenInstanceError` and `str()` is
+  `"p1:gpt:4"`.
+
+#### test_models_from_list_parses_strings_and_routes
+
+- **Given** a mixed list of strings and `ModelRoute` objects
+- **When** `models_from_list` runs
+- **Then** it returns `ModelRoute` objects in input order.
+
+#### test_models_from_list_splits_first_colon_only
+
+- **Given** `"p1:vendor:model:v2"`
+- **When** parsed
+- **Then** provider is `"p1"` and model is `"vendor:model:v2"`.
+
+#### test_models_from_list_rejects_bad_shape
+
+- **Given** the entries `""`, `"p1"`, `":"`, `"p1:"`, `":m"`, `42`, `None`
+  (loop inside the test)
+- **When** each is parsed
+- **Then** each raises `ValueError`.
+
+#### test_models_from_list_flags_yaml_mapping_misparse
+
+- **Given** an entry that is a mapping (`{"p1": "gpt"}`, what YAML produces
+  for an unquoted `- p1: gpt`)
+- **When** parsed
+- **Then** `ValueError` tells the user to quote `"provider:model"`.
+
+#### test_models_from_list_rejects_duplicate_route
+
+- **Given** `["p1:m1", "p1:m1"]`
+- **When** parsed
+- **Then** `ValueError` says "duplicate".
+- **And** (same test) `["p1:m1", "p2:m1"]` parses — same model under different
+  providers is allowed.
 
 ## Invariants
 
-- Allowed key set == the 16 `ProviderConfig` dataclass field names including
-  `transport` and the four cooldown keys, derived from `dataclasses.fields`
-  (no drift possible when fields change).
-- Required keys are exactly `name`, `api_base_url`, `model`, `api_key_env`.
-- Unknown keys are rejected even when all required keys are present (typo protection).
-- `get_api_key()` reads the environment at call time (never cached on the dataclass).
-- `ProviderConfig` is intentionally NOT frozen — embedders mutate `fallback_models`.
+- Allowed key set == the `ProviderConfig` dataclass field names (derived from
+  `dataclasses.fields`, so it cannot drift).
+- Required provider keys are exactly `name`, `api_base_url`, `api_key_env`.
+- Unknown keys are rejected even when all required keys are present.
+- `model` / `fallback_models` are removed keys with a targeted migration hint.
+- Provider names containing `:` are rejected at parse time.
+- `get_api_key()` reads the environment at call time (never cached).
+- `ProviderConfig` is intentionally NOT frozen.
+- `ModelRoute` is frozen; `models_from_list` preserves input order and rejects
+  duplicates.
+- Provider-existence validation is NOT done here — it belongs to
+  `LLMGate.__init__`.
 
 ## Edge cases
 
-- Unknown-key check runs before missing-required check (a typo'd dict fails with the
-  most actionable message).
-- Missing `name` itself: the error still fires and names the key (provider label falls
-  back to the entry index).
-- Mutable defaults (`fallback_models`, `extra_headers`) must use `default_factory` —
-  sharing between instances is a bug (asserted).
-
-## Provenance
-
-| llm-gate test | Origin |
-|---|---|
-| test_provider_config_attributes | ported from finbot tests/finbot/test_llm_client.py::TestProviderConfig (8-arg construction) |
-| test_get_api_key_from_env | ported; `os.environ[...] =` adapted to `monkeypatch.setenv` |
-| test_get_api_key_returns_none_when_not_set | ported |
-| test_providers_from_dicts_happy_path | new |
-| test_providers_from_dicts_optional_defaults | new (pins documented lib-default divergence from finbot YAML fill) |
-| test_providers_from_dicts_unknown_key_raises | new |
-| test_providers_from_dicts_missing_required_key_raises | new |
-| test_providers_from_dicts_removed_proxy_key_raises | new (T2 removal regression pin) |
-| test_provider_config_cooldown_defaults, test_providers_from_dicts_accepts_cooldown_keys | new (0.3.0 cooldown fields) |
-
-T2 semantics change: `test_providers_from_dicts_happy_path` (FULL dict swaps
-`proxy` → `transport: "relay"`) and `test_providers_from_dicts_optional_defaults`
-(`proxy=None` → `transport=None`) follow the 0.2.0 field swap. Count 7 → 8.
-0.3.0 cooldown config: count 8 → 10.
+- Unknown-key check runs before missing-required check.
+- Missing `name` itself: the error names the key and uses the entry index as
+  the label.
+- Mutable `extra_headers` uses `default_factory` (asserted).
+- A colon in a provider name is rejected; colons in the model id are allowed.
+- `models_from_list` accepts `ModelRoute` objects as well as strings.
+- Empty model-id sides (`"p:"`, `":m"`, `":"`) are rejected.
+- YAML mapping entries get the quote-the-string hint.

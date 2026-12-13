@@ -18,6 +18,8 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
   `sg._gate` / `sg._thread` / `sg._loop` (same policy as `LLMGate._clients`).
 - Fake clients are injected from the TEST thread before the first `complete()`
   (happens-before submit — safe), via a module-local `make_sync` factory that
+  forwards `models=[...]` through to the inner gate (routing sites pass
+  explicit ladders),
   also registers `sg.close` as a finalizer.
 - Blocking fakes never park ON the worker loop: their waits run via
   `asyncio.get_running_loop().run_in_executor(None, evt.wait, <bound>)` so the
@@ -121,14 +123,13 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
   (`__exit__` closed the gate; exceptions still propagate — `__exit__`
   returns None).
 
-#### test_reset_cooldowns_passthrough_clears_quota_state
-- **Given** a facade seeded with a quota window on the primary model and a
-  model affinity pointing at the fallback, driven by a recording fake
-- **When** `complete()` runs (affinity model tried first, quota-skipped
-  primary untouched), then `reset_cooldowns()`, then `complete()` again
-- **Then** the wrapper's `reset_cooldowns()` cleared the inner `_quota_until`
-  (direct call — GIL-atomic `dict.clear()`) while KEEPING `_model_affinity`;
-  the chain order (models called) shows affinity-first before and after.
+#### test_reset_cooldowns_passthrough_clears_quota_and_provider_down
+- **Given** a facade with one route, seeded with BOTH a per-model quota window
+  and a per-provider down window (either would skip the route)
+- **When** `reset_cooldowns()` is called, then `complete()`
+- **Then** the wrapper's `reset_cooldowns()` cleared both `_quota_until` and
+  `_provider_down_until` (direct call — GIL-atomic `dict.clear()`), and the
+  following `complete()` executed the route once.
 
 #### test_validate_passthrough_matches_inner_gate
 - **Given** one facade with every env resolvable and one with a missing key env

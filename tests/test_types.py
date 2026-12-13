@@ -10,7 +10,12 @@ import pytest
 
 import llm_gate
 from llm_gate.circuit_breaker import CircuitBreaker, CircuitState
-from llm_gate.config import ProviderConfig, providers_from_dicts
+from llm_gate.config import (
+    ModelRoute,
+    ProviderConfig,
+    models_from_list,
+    providers_from_dicts,
+)
 from llm_gate.gate import LLMGate
 from llm_gate.hooks import MetricsHook, StatsHook
 from llm_gate.rate_limiter import AsyncRateLimiter
@@ -143,12 +148,14 @@ def test_public_exports() -> None:
         "GateConfig": GateConfig,
         "LLMGate": LLMGate,
         "MetricsHook": MetricsHook,
+        "ModelRoute": ModelRoute,
         "PingResult": PingResult,
         "ProviderConfig": ProviderConfig,
         "StatsHook": StatsHook,
         "SyncLLMGate": SyncLLMGate,
         "TransportConfig": TransportConfig,
         "load_config": load_config,
+        "models_from_list": models_from_list,
         "providers_from_dicts": providers_from_dicts,
         "transports_from_dicts": transports_from_dicts,
     }
@@ -156,4 +163,4 @@ def test_public_exports() -> None:
     for name, obj in expected.items():
         assert getattr(llm_gate, name) is obj
     assert "load_providers" not in llm_gate.__all__
-    assert llm_gate.__version__ == "0.3.0"
+    assert llm_gate.__version__ == "0.4.0"

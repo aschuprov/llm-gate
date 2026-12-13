@@ -13,12 +13,13 @@ call `close()` to drain in-flight calls cleanly.
 import asyncio
 import logging
 import threading
+from collections.abc import Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Literal
 
-from llm_gate.config import ProviderConfig
+from llm_gate.config import ModelRoute, ProviderConfig
 from llm_gate.gate import LLMGate
 from llm_gate.hooks import MetricsHook, StatsHook
 from llm_gate.transport import TransportConfig
@@ -41,6 +42,7 @@ def _thread_main(
     state: _SyncState,
     providers: list[ProviderConfig],
     transports: list[TransportConfig] | None,
+    models: Sequence[str | ModelRoute] | None,
     stats_hook: StatsHook | None,
     metrics_hook: MetricsHook | None,
     http_module: Literal["httpx", "httpx2"],
@@ -59,6 +61,7 @@ def _thread_main(
             state.gate = LLMGate(
                 providers,
                 transports=transports,
+                models=models,
                 stats_hook=stats_hook,
                 metrics_hook=metrics_hook,
                 http_module=http_module,
@@ -98,6 +101,8 @@ class SyncLLMGate:
         self,
         providers: list[ProviderConfig],
         transports: list[TransportConfig] | None = None,
+        *,
+        models: Sequence[str | ModelRoute] | None = None,
         stats_hook: StatsHook | None = None,
         metrics_hook: MetricsHook | None = None,
         http_module: Literal["httpx", "httpx2"] = "httpx",
@@ -107,10 +112,12 @@ class SyncLLMGate:
 
         Raises:
             ValueError: Whatever the inner LLMGate constructor raised
-                (duplicate/blank provider names, negative cooldown fields,
-                unknown or uninstalled http_module, bad transport
-                references, ...) — re-raised here on the calling thread
-                after the worker thread is joined and cleaned up.
+                (duplicate/blank provider names, a provider name containing
+                ':', negative cooldown fields, unknown or uninstalled
+                http_module, bad transport references, malformed/duplicate
+                model routes, a route referencing an unknown provider, ...) —
+                re-raised here on the calling thread after the worker thread
+                is joined and cleaned up.
             RuntimeError: The worker thread died before signaling ready.
         """
         self._closed = False
@@ -124,7 +131,15 @@ class SyncLLMGate:
             target=_thread_main,
             name=thread_name,  # named before start: tests poll for the name
             daemon=True,
-            args=(state, providers, transports, stats_hook, metrics_hook, http_module),
+            args=(
+                state,
+                providers,
+                transports,
+                models,
+                stats_hook,
+                metrics_hook,
+                http_module,
+            ),
         )
         thread.start()
         while not state.ready.wait(0.1):
@@ -274,10 +289,9 @@ class SyncLLMGate:
                 )
 
     def reset_cooldowns(self) -> None:
-        """Clear the inner gate's cooldown/quota windows.
+        """Clear the inner gate's per-model and per-provider cooldown windows.
 
         A direct call — dict.clear() is GIL-atomic, no loop hop needed.
-        Model affinity is the inner gate's concern and is kept by it.
         """
         self._gate.reset_cooldowns()
 

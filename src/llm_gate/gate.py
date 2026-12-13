@@ -1,9 +1,9 @@
 """LLMGate: quota-aware multi-provider router for OpenAI-compatible endpoints.
 
-Routes chat-completion calls across a provider chain with a retry ladder, quota
-cooldowns, model affinity, and health ping; typed CallResult outcomes with hook
-support. complete() never raises: every failure is returned as
-CallResult(ok=False, ...).
+Routes chat-completion calls across a global, ordered ``provider:model``
+priority list with a retry ladder, quota cooldowns, provider-down short-circuit,
+and health ping; typed CallResult outcomes with hook support. complete() never
+raises: every failure is returned as CallResult(ok=False, ...).
 """
 
 # pyright: strict
@@ -16,6 +16,7 @@ import random
 import re
 import ssl
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, Literal, cast
 
@@ -25,7 +26,7 @@ from typing import Any, Literal, cast
 import httpx  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from openai import AsyncOpenAI
 
-from llm_gate.config import ProviderConfig
+from llm_gate.config import ModelRoute, ProviderConfig, models_from_list
 from llm_gate.hooks import (
     MetricsHook,
     StatsHook,
@@ -64,13 +65,14 @@ class ProviderInitError(Exception):
 
 
 class LLMGate:
-    """Router for OpenAI-compatible calls with per-provider fallback.
+    """Router for OpenAI-compatible calls over a global model priority list.
 
     Features:
-    - Multiple providers tried in config order
+    - One ordered ``provider:model`` list: first route is tried first every call
+    - Provider-down short-circuit: a connection error or 5xx skips the rest of
+      that provider's routes and sets a per-provider cooldown
     - Per-provider limiting: AsyncRateLimiter (min interval) OR Semaphore (max parallel)
     - Lazy client construction per provider (cached)
-    - Model chain per provider: last-good model first, then primary, then fallbacks
     - Quota/dead-catalog cooldowns keyed "provider:model" (in-memory)
     - Typed results; hooks for stats/metrics that can never break the call path
 
@@ -144,18 +146,30 @@ class LLMGate:
         self,
         providers: list[ProviderConfig],
         transports: list[TransportConfig] | None = None,
+        *,
+        models: Sequence[str | ModelRoute] | None = None,
         stats_hook: StatsHook | None = None,
         metrics_hook: MetricsHook | None = None,
         http_module: Literal["httpx", "httpx2"] = "httpx",
     ) -> None:
-        """Initialize the gate with providers tried in order.
+        """Initialize the gate with connection providers and model routes.
+
+        Args:
+            providers: Connection-only provider definitions.
+            transports: Named egress routes referenced by providers.
+            models: Ordered ``"provider:model"`` routes (strings or
+                ModelRoute objects); the first entry has the highest priority.
+                ``None`` means no routes; ``complete()`` then returns
+                AllModelsExhausted.
 
         Raises:
             ValueError: On an unknown or uninstalled http_module, duplicate
-                provider names, blank provider name, negative
-                rate_limit_interval, max_concurrent < 1, negative cooldown
-                fields, blank transport name, duplicate transport names, or
-                a provider referencing an unknown transport.
+                provider names, blank provider name, a provider name containing
+                ``":"``, negative rate_limit_interval, max_concurrent < 1,
+                negative cooldown fields, blank transport name, duplicate
+                transport names, a provider referencing an unknown transport,
+                a malformed/duplicate model route, or a model route
+                referencing an unknown provider.
         """
         if http_module not in _HTTP_MODULE_NAMES:
             choices = ", ".join(repr(n) for n in _HTTP_MODULE_NAMES)
@@ -171,6 +185,11 @@ class LLMGate:
         for name in names:
             if not name or not name.strip():
                 raise ValueError(f"Provider name must be non-empty, got {name!r}")
+            if ":" in name:
+                raise ValueError(
+                    f"Provider name must not contain ':' (model routes use "
+                    f"'<provider>:<model>' syntax), got {name!r}"
+                )
         duplicates = {n for n in names if names.count(n) > 1}
         if duplicates:
             raise ValueError(f"Duplicate provider names: {sorted(duplicates)}")
@@ -189,6 +208,7 @@ class LLMGate:
                 "terminal_cooldown_s",
                 "unavailable_cooldown_s",
                 "unannounced_rate_limit_cooldown_s",
+                "provider_cooldown_s",
             ):
                 value = getattr(provider, f_name)
                 if value < 0:
@@ -216,8 +236,25 @@ class LLMGate:
                 )
 
         self.providers = providers
+        self._by_name: dict[str, ProviderConfig] = {p.name: p for p in providers}
         self._stats_hook = stats_hook
         self._metrics_hook = metrics_hook
+
+        # Ordered priority ladder; first route is tried first on every call.
+        self.models: list[ModelRoute] = models_from_list(models or [])
+        known_providers = set(names)
+        for route in self.models:
+            if route.provider not in known_providers:
+                raise ValueError(
+                    f"Model route '{route}' references unknown provider "
+                    f"'{route.provider}'; available: {sorted(known_providers)}"
+                )
+        if providers and not self.models:
+            logger.warning(
+                "LLMGate has %d provider(s) but no model routes; complete() "
+                "will return AllModelsExhausted until 'models' is configured",
+                len(providers),
+            )
 
         # Per-provider lazy clients and limiters (rate limiter OR semaphore).
         # Values are Any-typed: tests inject SimpleNamespace fakes.
@@ -227,10 +264,11 @@ class LLMGate:
         # Any: httpx2 clients are not httpx.AsyncClient, tests inject fakes.
         self._http_clients: dict[str, Any] = {}
         self._limiters: dict[str, AsyncRateLimiter | asyncio.Semaphore] = {}
-        # dynamic model switching: "provider:model" -> epoch-until the model's
-        # quota is exhausted (from 429 RetryInfo), and provider -> last good model
+        # Cooldown state: "provider:model" -> epoch-until the model's quota is
+        # exhausted (429/dead-catalog/terminal), and provider -> epoch-until the
+        # provider is treated as unreachable (connection error or 5xx).
         self._quota_until: dict[str, float] = {}
-        self._model_affinity: dict[str, str] = {}
+        self._provider_down_until: dict[str, float] = {}
 
         for provider in providers:
             if provider.max_concurrent is not None:
@@ -363,155 +401,19 @@ class LLMGate:
         self._http_clients[provider.name] = http_client
         return client
 
-    def _model_chain(self, provider: ProviderConfig) -> list[str]:
-        """Ordered model candidates: last-good model first, then primary, then
-        fallback_models (deduplicated)."""
-        chain: list[str] = []
-        for m in [
-            self._model_affinity.get(provider.name),
-            provider.model,
-            *provider.fallback_models,
-        ]:
-            if m and m not in chain:
-                chain.append(m)
-        return chain
+    @staticmethod
+    def _is_provider_down(error: CallError) -> bool:
+        """True when an error means the provider itself is unreachable.
 
-    async def _try_provider(
-        self,
-        provider: ProviderConfig,
-        messages: list[dict[str, str]],
-        temperature: float,
-        model: str | None,
-        agent_type: str,
-        **kwargs: Any,
-    ) -> CallResult:
-        """Try a single provider, walking its model chain.
-
-        An explicit model override pins one model. Otherwise candidates are
-        tried in order; a model whose quota window is marked exhausted
-        (from a 429 RetryInfo) is skipped until the window expires.
+        A connection error (DNS failure / refused / unreachable base URL) or
+        any HTTP 5xx marks the provider down. ``APITimeoutError`` is a
+        different type name and stays a per-model terminal failure - timeouts
+        can be model-specific load, not a dead provider.
         """
-        try:
-            client = await self._get_client(provider)
-        except ProviderInitError as e:
-            return CallResult(
-                ok=False,
-                error=CallError(
-                    error_type="ProviderInitError", error=str(e), provider=provider.name
-                ),
-            )
-
-        limiter = self._limiters[provider.name]
-        models = [model] if model else self._model_chain(provider)
-
-        last_error: CallError | None = None
-        for m in models:
-            key = f"{provider.name}:{m}"
-            until = self._quota_until.get(key, 0)
-            if until > time.time():
-                logger.info(
-                    "Skipping %s: quota exhausted, retry after %s",
-                    key,
-                    datetime.fromtimestamp(until, tz=timezone.utc).isoformat(),
-                )
-                continue
-
-            params: dict[str, Any] = {
-                "model": m,
-                "messages": messages,
-                "temperature": temperature,
-                "timeout": provider.timeout,
-                **kwargs,
-            }
-
-            attempt_start = time.time()
-            async with limiter:
-                result = await self._execute_call(
-                    provider, client, params, agent_type=agent_type
-                )
-            latency_ms = int((time.time() - attempt_start) * 1000)
-
-            error = result.error
-            if error is not None:
-                last_error = error
-                retry_at = error.quota_retry_at
-                if retry_at is not None:
-                    self._quota_until[key] = retry_at
-                    emit_stats(
-                        self._stats_hook,
-                        CallAttemptEvent(
-                            provider=provider.name,
-                            model=m,
-                            agent_type=agent_type,
-                            status="quota_exhausted",
-                            latency_ms=latency_ms,
-                            error_type=error.error_type,
-                            quota_until=retry_at,
-                        ),
-                    )
-                    logger.warning(
-                        "%s daily quota exhausted - switching model (next try after %s)",
-                        key,
-                        datetime.fromtimestamp(retry_at, tz=timezone.utc).isoformat(),
-                    )
-                else:
-                    if error.status_code in (403, 404):
-                        # dead catalog entry (e.g. 404 gemini-2.5-*): skip for
-                        # hours instead of re-probing it on every call
-                        self._quota_until[key] = time.time() + provider.unavailable_cooldown_s
-                        logger.warning(
-                            "%s permanently unavailable - skipping %.0fmin",
-                            key,
-                            provider.unavailable_cooldown_s / 60,
-                        )
-                    else:
-                        # terminal failure after retries (timeout/5xx/conn): cool
-                        # the model down for 30 min. Without this, a dead
-                        # 12-model chain re-walks on EVERY call, burning the task
-                        # timeout before the chain ever reaches the next provider.
-                        self._quota_until[key] = time.time() + provider.terminal_cooldown_s
-                        logger.info(
-                            "%s failed after retries - cooling down %.0fmin",
-                            key,
-                            provider.terminal_cooldown_s / 60,
-                        )
-                    emit_stats(
-                        self._stats_hook,
-                        CallAttemptEvent(
-                            provider=provider.name,
-                            model=m,
-                            agent_type=agent_type,
-                            status="failed",
-                            latency_ms=latency_ms,
-                            error_type=error.error_type,
-                        ),
-                    )
-                continue  # failed for this model - try the next in the chain
-            emit_stats(
-                self._stats_hook,
-                CallAttemptEvent(
-                    provider=provider.name,
-                    model=m,
-                    agent_type=agent_type,
-                    status="success",
-                    latency_ms=latency_ms,
-                ),
-            )
-
-            # success: stick to the model that works until it fails
-            self._model_affinity[provider.name] = m
-            return result
-
-        if last_error is not None:
-            return CallResult(ok=False, error=last_error)
-        return CallResult(
-            ok=False,
-            error=CallError(
-                error_type="AllModelsExhausted",
-                error=f"All models exhausted for provider '{provider.name}'",
-                provider=provider.name,
-            ),
-        )
+        status_code = error.status_code
+        return (
+            status_code is not None and 500 <= status_code < 600
+        ) or error.error_type == "APIConnectionError"
 
     async def _execute_call(
         self,
@@ -704,129 +606,258 @@ class LLMGate:
         agent_type: str = "Unknown",
         **kwargs: Any,
     ) -> CallResult:
-        """Call the LLM with provider fallback, limiting and retry logic.
+        """Call the LLM walking the global model priority list.
 
-        Tries each provider in order; each provider gets its own retry attempts
-        before falling back. Never raises.
+        Routes are tried in ``models`` order (first = highest priority). A
+        provider that returns a connection error or 5xx is skipped for the rest
+        of this call and for ``provider_cooldown_s`` seconds. An explicit
+        ``model`` filters the configured routes by model id (an unlisted model
+        is not callable). Never raises.
         """
-        last_error: CallResult | None = None
+        if not self.providers:
+            return CallResult(
+                ok=False,
+                error=CallError(
+                    error_type="AllProvidersFailed",
+                    error="No providers configured",
+                ),
+            )
 
-        for provider in self.providers:
-            logger.debug("Attempting provider '%s'", provider.name)
-            try:
-                result = await self._try_provider(
-                    provider,
-                    messages,
-                    temperature,
-                    model=model,
-                    agent_type=agent_type,
-                    **kwargs,
-                )
-            except Exception as e:  # never-raise guard
-                logger.error(
-                    "Unexpected error while trying provider '%s': %s",
-                    provider.name,
-                    type(e).__name__,
-                    exc_info=True,
-                )
-                result = CallResult(
-                    ok=False,
-                    error=CallError(
-                        error_type=type(e).__name__,
-                        error=str(e),
-                        provider=provider.name,
-                    ),
-                )
+        candidates = (
+            [route for route in self.models if route.model == model]
+            if model is not None
+            else list(self.models)
+        )
 
-            error = result.error
-            if error is not None:
-                last_error = result
-                remaining = len(self.providers) - self.providers.index(provider) - 1
-                if remaining > 0:
-                    fallback_names = [
-                        p.name for p in self.providers[self.providers.index(provider) + 1 :]
-                    ]
-                    logger.warning(
-                        "Provider '%s' failed: %s. Falling back to %s (%d remaining).",
-                        provider.name,
-                        error.error_type,
-                        fallback_names,
-                        remaining,
-                    )
-                else:
-                    logger.error(
-                        "Provider '%s' failed and no more fallback providers available.",
-                        provider.name,
-                    )
+        now = time.time()
+        # Same-call skips must not depend on the timed window: with
+        # provider_cooldown_s == 0 the window expires immediately, yet all of
+        # the down provider's remaining routes must still be skipped.
+        down_this_call: set[str] = set()
+        init_failed: set[str] = set()
+        last_error: CallError | None = None
+
+        for route in candidates:
+            provider_name = route.provider
+            key = f"{provider_name}:{route.model}"
+
+            if (
+                provider_name in down_this_call
+                or self._provider_down_until.get(provider_name, 0.0) > now
+            ):
+                logger.info(
+                    "Skipping %s: provider '%s' unavailable", key, provider_name
+                )
+                continue
+            quota_until = self._quota_until.get(key, 0.0)
+            if quota_until > now:
+                logger.info(
+                    "Skipping %s: quota exhausted, retry after %s",
+                    key,
+                    datetime.fromtimestamp(quota_until, tz=timezone.utc).isoformat(),
+                )
+                continue
+            if provider_name in init_failed:
                 continue
 
-            logger.info("Provider '%s' succeeded", provider.name)
-            return result
+            provider = self._by_name[provider_name]
+            try:
+                client = await self._get_client(provider)
+            except ProviderInitError as e:
+                init_failed.add(provider_name)
+                last_error = CallError(
+                    error_type="ProviderInitError",
+                    error=str(e),
+                    provider=provider_name,
+                )
+                continue
 
-        logger.error("All %d provider(s) failed", len(self.providers))
+            params: dict[str, Any] = {
+                "model": route.model,
+                "messages": messages,
+                "temperature": temperature,
+                "timeout": provider.timeout,
+                **kwargs,
+            }
+
+            attempt_start = time.time()
+            async with self._limiters[provider_name]:
+                result = await self._execute_call(
+                    provider, client, params, agent_type=agent_type
+                )
+            latency_ms = int((time.time() - attempt_start) * 1000)
+
+            error = result.error
+            if error is None:
+                emit_stats(
+                    self._stats_hook,
+                    CallAttemptEvent(
+                        provider=provider_name,
+                        model=route.model,
+                        agent_type=agent_type,
+                        status="success",
+                        latency_ms=latency_ms,
+                    ),
+                )
+                logger.info(
+                    "Provider '%s' model '%s' succeeded", provider_name, route.model
+                )
+                return result
+
+            last_error = error
+            retry_at = error.quota_retry_at
+            if retry_at is not None:
+                self._quota_until[key] = retry_at
+                emit_stats(
+                    self._stats_hook,
+                    CallAttemptEvent(
+                        provider=provider_name,
+                        model=route.model,
+                        agent_type=agent_type,
+                        status="quota_exhausted",
+                        latency_ms=latency_ms,
+                        error_type=error.error_type,
+                        quota_until=retry_at,
+                    ),
+                )
+                logger.warning(
+                    "%s daily quota exhausted - switching model (next try after %s)",
+                    key,
+                    datetime.fromtimestamp(retry_at, tz=timezone.utc).isoformat(),
+                )
+                continue
+
+            if error.status_code in (403, 404):
+                self._quota_until[key] = time.time() + provider.unavailable_cooldown_s
+                emit_stats(
+                    self._stats_hook,
+                    CallAttemptEvent(
+                        provider=provider_name,
+                        model=route.model,
+                        agent_type=agent_type,
+                        status="failed",
+                        latency_ms=latency_ms,
+                        error_type=error.error_type,
+                    ),
+                )
+                logger.warning(
+                    "%s permanently unavailable - skipping %.0fmin",
+                    key,
+                    provider.unavailable_cooldown_s / 60,
+                )
+                continue
+
+            if self._is_provider_down(error):
+                down_this_call.add(provider_name)
+                self._provider_down_until[provider_name] = (
+                    time.time() + provider.provider_cooldown_s
+                )
+                emit_stats(
+                    self._stats_hook,
+                    CallAttemptEvent(
+                        provider=provider_name,
+                        model=route.model,
+                        agent_type=agent_type,
+                        status="failed",
+                        latency_ms=latency_ms,
+                        error_type=error.error_type,
+                    ),
+                )
+                logger.warning(
+                    "Provider '%s' unavailable (%s) via %s - skipping its "
+                    "remaining models, re-probe after %.0fs",
+                    provider_name,
+                    error.error_type,
+                    key,
+                    provider.provider_cooldown_s,
+                )
+                continue
+
+            self._quota_until[key] = time.time() + provider.terminal_cooldown_s
+            emit_stats(
+                self._stats_hook,
+                CallAttemptEvent(
+                    provider=provider_name,
+                    model=route.model,
+                    agent_type=agent_type,
+                    status="failed",
+                    latency_ms=latency_ms,
+                    error_type=error.error_type,
+                ),
+            )
+            logger.info(
+                "%s failed after retries - cooling down %.0fmin",
+                key,
+                provider.terminal_cooldown_s / 60,
+            )
+            continue
+
         if last_error is not None:
-            return last_error
+            logger.error("All %d model route(s) failed", len(candidates))
+            return CallResult(ok=False, error=last_error)
+        logger.error("No model route was attempted or configured")
         return CallResult(
             ok=False,
             error=CallError(
-                error_type="AllProvidersFailed",
-                error="All providers failed",
+                error_type="AllModelsExhausted",
+                error="No model route available (empty list or all routes skipped)",
             ),
         )
 
     async def ping(self) -> PingResult:
         """Test connectivity with a minimal request.
 
-        Walks the FULL provider x model chain (same order as complete, skipping
-        quota-exhausted models) — a chain where any model answers is healthy.
-        Bypasses limiting to give immediate feedback.
+        Walks the global model priority list (same order as complete, skipping
+        provider-down and quota-exhausted routes) - the first route that answers
+        is healthy. Bypasses limiting to give immediate feedback. Read-only:
+        never writes cooldown state.
         """
         if not self.providers:
             return PingResult(ok=False, error="No providers configured")
 
+        now = time.time()
         errors: list[str] = []
-        for provider in self.providers:
-            for model in self._model_chain(provider):
-                key = f"{provider.name}:{model}"
-                until = self._quota_until.get(key, 0)
-                if until > time.time():
-                    errors.append(f"{key}: quota exhausted")
-                    continue
-                start = time.time()
-                try:
-                    client = await self._get_client(provider)
-                    response = await client.chat.completions.create(
-                        model=model,
-                        messages=[{"role": "user", "content": "Respond with OK"}],
-                        max_tokens=3,
-                        temperature=0.0,
-                        timeout=max(60.0, provider.timeout * 0.5),
-                    )
-                    # strict source parity: no `or ""` fallback - a None content
-                    # raises AttributeError here, is caught below, and the walk
-                    # counts this model as a failed probe
-                    content = response.choices[0].message.content
-                    latency_ms = (time.time() - start) * 1000
-                    return PingResult(
-                        ok=True,
-                        provider=provider.name,
-                        model=model,
-                        latency_ms=round(latency_ms, 0),
-                        response=content.strip(),
-                    )
-                except Exception as e:
-                    errors.append(f"{key}: {type(e).__name__}")
-                    continue
+        for route in self.models:
+            key = f"{route.provider}:{route.model}"
+            if self._provider_down_until.get(route.provider, 0.0) > now:
+                errors.append(f"{key}: provider unavailable")
+                continue
+            if self._quota_until.get(key, 0.0) > now:
+                errors.append(f"{key}: quota exhausted")
+                continue
+            provider = self._by_name[route.provider]
+            start = time.time()
+            try:
+                client = await self._get_client(provider)
+                response = await client.chat.completions.create(
+                    model=route.model,
+                    messages=[{"role": "user", "content": "Respond with OK"}],
+                    max_tokens=3,
+                    temperature=0.0,
+                    timeout=max(60.0, provider.timeout * 0.5),
+                )
+                # strict source parity: no `or ""` fallback - a None content
+                # raises AttributeError here, is caught below, and the walk
+                # counts this model as a failed probe
+                content = response.choices[0].message.content
+                latency_ms = (time.time() - start) * 1000
+                return PingResult(
+                    ok=True,
+                    provider=route.provider,
+                    model=route.model,
+                    latency_ms=round(latency_ms, 0),
+                    response=content.strip(),
+                )
+            except Exception as e:
+                errors.append(f"{key}: {type(e).__name__}")
+                continue
 
         return PingResult(ok=False, error="; ".join(errors[:6]) or "no model answered")
 
     def reset_cooldowns(self) -> None:
-        """Clear all in-memory cooldown/quota-skip windows.
-
-        Model affinity (the last-good model per provider) is a different concern
-        and is deliberately kept.
-        """
+        """Clear all in-memory cooldown windows (per-model and per-provider)."""
         self._quota_until.clear()
+        self._provider_down_until.clear()
 
     def validate(self) -> list[str]:
         """Cheap no-network configuration preflight; empty list = no problems.
@@ -838,8 +869,11 @@ class LLMGate:
         the ctor does not re-validate transport shape, so hand-built configs
         are caught here). Reads the environment but never writes it, builds no
         clients, touches no network. Constructor-raised concerns (blank or
-        duplicate names, unknown transport references) raise before this can
-        run and are out of scope.
+        duplicate names, unknown transport references, malformed/duplicate
+        model routes, a route referencing an unknown provider) raise before
+        this can run and are out of scope. An empty model-route list is NOT a
+        preflight problem: with providers but no routes, ``complete()`` simply
+        returns ``AllModelsExhausted``.
         """
         problems: list[str] = []
         seen: set[str] = set()

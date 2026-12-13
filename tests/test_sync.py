@@ -49,6 +49,7 @@ def make_sync(
     def factory(
         providers: list[ProviderConfig], content: str = "sync-ok", **kwargs: Any
     ) -> SyncLLMGate:
+        # kwargs may carry models=[...]; SyncLLMGate forwards them to the gate
         sg = SyncLLMGate(providers, **kwargs)
         for p in providers:
             sg._gate._clients[p.name] = fake_client(content)
@@ -83,7 +84,12 @@ def test_custom_thread_name_used_by_worker_and_hooks_fire_there(
     make_provider: Callable[..., ProviderConfig],
 ) -> None:
     hook = _RecordingStatsHook()
-    sg = make_sync([make_provider("p1")], stats_hook=hook, thread_name="billing-sync")
+    sg = make_sync(
+        [make_provider("p1")],
+        models=["p1:m1"],
+        stats_hook=hook,
+        thread_name="billing-sync",
+    )
 
     result = sg.complete(MESSAGES, 0.0)
 
@@ -120,7 +126,9 @@ def test_complete_returns_callresult_and_forwards_arguments(
 ) -> None:
     for agent_type, expected_agent in ((None, "Unknown"), ("billing", "billing")):
         hook = _RecordingStatsHook()
-        sg = make_sync([make_provider("p1")], stats_hook=hook)
+        sg = make_sync(
+            [make_provider("p1")], models=["p1:m-override"], stats_hook=hook
+        )
         create = sg._gate._clients["p1"].chat.completions.create
         assert create.await_count == 0
 
@@ -153,7 +161,7 @@ def test_complete_returns_error_result_on_provider_failure(
     make_sync: Callable[..., SyncLLMGate],
     make_provider: Callable[..., ProviderConfig],
 ) -> None:
-    sg = make_sync([make_provider("p1")])
+    sg = make_sync([make_provider("p1")], models=["p1:m1"])
     _override_client(sg, AsyncMock(side_effect=RuntimeError("provider down")))
 
     result = sg.complete(MESSAGES, 0.0)  # returns, never raises
@@ -168,7 +176,7 @@ def test_complete_from_many_threads_all_succeed(
     make_sync: Callable[..., SyncLLMGate],
     make_provider: Callable[..., ProviderConfig],
 ) -> None:
-    sg = make_sync([make_provider("p1", max_concurrent=8)])
+    sg = make_sync([make_provider("p1", max_concurrent=8)], models=["p1:m1"])
     results: list[CallResult | None] = [None] * 8
 
     def worker(i: int) -> None:
@@ -220,7 +228,7 @@ def test_close_drains_in_flight_call_and_runs_inner_aclose_once(
         await asyncio.get_running_loop().run_in_executor(None, release.wait, 10)
         return response_ns("drained-answer")
 
-    sg = make_sync([make_provider("p1")])
+    sg = make_sync([make_provider("p1")], models=["p1:m1"])
     _override_client(sg, blocking_create)
     aclose_spy = Mock(side_effect=sg._gate.aclose)
     sg._gate.aclose = aclose_spy
@@ -277,7 +285,7 @@ def test_context_manager_closes_gate_on_exit(
     make_sync: Callable[..., SyncLLMGate],
     make_provider: Callable[..., ProviderConfig],
 ) -> None:
-    with make_sync([make_provider("p1")]) as sg:
+    with make_sync([make_provider("p1")], models=["p1:m1"]) as sg:
         result = sg.complete(MESSAGES, 0.0)
         assert result.ok is True
 
@@ -285,12 +293,12 @@ def test_context_manager_closes_gate_on_exit(
         sg.complete(MESSAGES, 0.0)
 
 
-def test_reset_cooldowns_passthrough_clears_quota_state(
+def test_reset_cooldowns_passthrough_clears_quota_and_provider_down(
     make_sync: Callable[..., SyncLLMGate],
     make_provider: Callable[..., ProviderConfig],
     response_ns: Callable[[str], SimpleNamespace],
 ) -> None:
-    sg = make_sync([make_provider("p1", fallback_models=["m2"])])
+    sg = make_sync([make_provider("p1")], models=["p1:m1"])
     models_called: list[str] = []
 
     async def recording_create(**kwargs: Any) -> SimpleNamespace:
@@ -298,19 +306,16 @@ def test_reset_cooldowns_passthrough_clears_quota_state(
         return response_ns("sync-ok")
 
     _override_client(sg, recording_create)
-    # seed: primary under a quota window, affinity pins the fallback first
+    # seed both cooldown maps; either would skip the only route
     sg._gate._quota_until["p1:m1"] = time.time() + 3600.0
-    sg._gate._model_affinity["p1"] = "m2"
-
-    assert sg.complete(MESSAGES, 0.0).ok is True
-    assert models_called == ["m2"]  # affinity first; quota-skipped m1 untouched
+    sg._gate._provider_down_until["p1"] = time.time() + 3600.0
 
     sg.reset_cooldowns()
     assert sg._gate._quota_until == {}
-    assert sg._gate._model_affinity == {"p1": "m2"}  # affinity kept
+    assert sg._gate._provider_down_until == {}
 
     assert sg.complete(MESSAGES, 0.0).ok is True
-    assert models_called == ["m2", "m2"]  # affinity still orders the chain
+    assert models_called == ["m1"]
 
 
 def test_validate_passthrough_matches_inner_gate(
@@ -361,7 +366,7 @@ def test_crash_straggler_returns_worker_thread_lost(
         await asyncio.get_running_loop().run_in_executor(None, park_done.wait, 10)
         return response_ns("never-reached")
 
-    sg = make_sync([make_provider("p1")])
+    sg = make_sync([make_provider("p1")], models=["p1:m1"])
     _override_client(sg, parked_create)
 
     outcomes: list[CallResult] = []

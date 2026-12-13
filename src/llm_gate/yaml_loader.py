@@ -6,7 +6,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from llm_gate.config import ProviderConfig, providers_from_dicts
+from llm_gate.config import (
+    ModelRoute,
+    ProviderConfig,
+    models_from_list,
+    providers_from_dicts,
+)
 from llm_gate.transport import TransportConfig, transports_from_dicts
 
 
@@ -16,6 +21,8 @@ class GateConfig:
 
     providers: list[ProviderConfig]
     transports: list[TransportConfig] = field(default_factory=list[TransportConfig])
+    # Ordered priority ladder; first route is tried first
+    models: list[ModelRoute] = field(default_factory=list[ModelRoute])
 
 
 def load_config(path: str | Path) -> GateConfig:
@@ -23,15 +30,17 @@ def load_config(path: str | Path) -> GateConfig:
 
     Reads the top-level ``llm`` mapping; all other top-level keys are ignored
     (forward compatible), as are keys inside ``llm:`` other than ``enabled`` /
-    ``providers`` / ``transports``. Explicit ``llm.enabled: false`` disables the
-    gate and returns an empty GateConfig before any section parsing. Provider
-    entries are validated strictly by :func:`llm_gate.config.providers_from_dicts`,
-    transport entries by :func:`llm_gate.transport.transports_from_dicts`.
+    ``providers`` / ``transports`` / ``models``. Explicit ``llm.enabled: false``
+    disables the gate and returns an empty GateConfig before any section
+    parsing. Provider entries are validated strictly by
+    :func:`llm_gate.config.providers_from_dicts`, model routes by
+    :func:`llm_gate.config.models_from_list`, transport entries by
+    :func:`llm_gate.transport.transports_from_dicts`.
 
     Deliberately absent vs application-layer loaders: no default provider
     injection and no optional-key default fill — the dataclass defaults are the
     single source of defaults. An empty or comment-only document parses as
-    ``GateConfig([], [])``.
+    ``GateConfig([], [], [])``.
 
     Requires pyyaml (``pip install llm-gate[yaml]``); the import is lazy so
     the core library works without the extra.
@@ -51,8 +60,9 @@ def load_config(path: str | Path) -> GateConfig:
     doc: Any = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     llm_cfg: Any = doc.get("llm", {})
     if llm_cfg.get("enabled", True) is False:
-        return GateConfig(providers=[], transports=[])
+        return GateConfig(providers=[], transports=[], models=[])
     return GateConfig(
         providers=providers_from_dicts(llm_cfg.get("providers", [])),
         transports=transports_from_dicts(llm_cfg.get("transports", [])),
+        models=models_from_list(llm_cfg.get("models", [])),
     )

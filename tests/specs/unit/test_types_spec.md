@@ -81,14 +81,14 @@ the package.
 
 - **Given** the installed `llm_gate` package
 - **When** `__all__` and `getattr` are checked
-- **Then** `set(llm_gate.__all__)` equals EXACTLY the 17 expected names (set
+- **Then** `set(llm_gate.__all__)` equals EXACTLY the 19 expected names (set
   equality): `AsyncRateLimiter`, `CallAttemptEvent`, `CallError`, `CallResult`,
   `CircuitBreaker`, `CircuitState`, `GateConfig`, `LLMGate`, `MetricsHook`,
-  `PingResult`, `ProviderConfig`, `StatsHook`, `SyncLLMGate`,
-  `TransportConfig`, `load_config`, `providers_from_dicts`,
+  `ModelRoute`, `PingResult`, `ProviderConfig`, `StatsHook`, `SyncLLMGate`,
+  `TransportConfig`, `load_config`, `models_from_list`, `providers_from_dicts`,
   `transports_from_dicts`; each name resolves via `getattr` to the very
   class/function imported from its submodule; `"load_providers"` is NOT in
-  `llm_gate.__all__`; and `llm_gate.__version__` equals "0.3.0".
+  `llm_gate.__all__`; and `llm_gate.__version__` equals "0.4.0".
 
 ## Invariants
 

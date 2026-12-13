@@ -25,27 +25,28 @@ class TestConstructorValidation:
         for name in ("", "   "):
             provider = make_provider(name)
             with pytest.raises(ValueError, match="name"):
-                LLMGate(providers=[provider])
+                LLMGate(providers=[provider], models=["p1:m1"])
 
     def test_negative_rate_limit_interval_raises_value_error(self, make_provider):
         provider = make_provider("p1", rate_limit_interval=-0.1)
         with pytest.raises(ValueError, match="rate_limit_interval"):
-            LLMGate(providers=[provider])
+            LLMGate(providers=[provider], models=["p1:m1"])
 
     def test_max_concurrent_below_one_raises_value_error(self, make_provider):
         provider = make_provider("p1", max_concurrent=0)
         with pytest.raises(ValueError, match="max_concurrent"):
-            LLMGate(providers=[provider])
+            LLMGate(providers=[provider], models=["p1:m1"])
 
     def test_negative_cooldown_fields_raise_value_error(self, make_provider):
         for f_name in (
             "terminal_cooldown_s",
             "unavailable_cooldown_s",
             "unannounced_rate_limit_cooldown_s",
+            "provider_cooldown_s",
         ):
             provider = make_provider("p1", **{f_name: -1})
             with pytest.raises(ValueError, match=f_name) as excinfo:
-                LLMGate(providers=[provider])
+                LLMGate(providers=[provider], models=["p1:m1"])
             message = str(excinfo.value)
             assert "p1" in message
             assert "-1" in message
@@ -72,7 +73,7 @@ class TestConstructorValidation:
         for ref in ("corp", ""):  # blank "" must FAIL here, never coerce to direct
             provider = make_provider("p1", transport=ref)
             with pytest.raises(ValueError, match="unknown transport") as excinfo:
-                LLMGate(providers=[provider])
+                LLMGate(providers=[provider], models=["p1:m1"])
             message = str(excinfo.value)
             assert "p1" in message
             assert repr(ref) in message
@@ -95,6 +96,14 @@ class TestConstructorValidation:
             transports=[shared],
         )
         assert gate_shared._transports == {"corp": shared}
+
+    def test_provider_name_with_colon_raises_value_error(self, make_provider):
+        with pytest.raises(ValueError, match="must not contain ':'"):
+            LLMGate(providers=[make_provider("p1:x")])
+
+    def test_unknown_model_route_provider_raises_value_error(self, make_provider):
+        with pytest.raises(ValueError, match="unknown provider"):
+            LLMGate(providers=[make_provider("p1")], models=["p2:m1"])
 
 
 class TestMultiProvider:
@@ -128,7 +137,7 @@ class TestMultiProvider:
 
     async def test_model_override_uses_custom_model(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:custom-model"])
         gate._clients["p1"] = fake_client("OK")
         await gate.complete(messages=MESSAGES, temperature=0.3, model="custom-model")
         kwargs = gate._clients["p1"].chat.completions.create.call_args.kwargs
@@ -140,7 +149,7 @@ class TestRateLimiting:
     # backward under host clock sync
     async def test_complete_applies_rate_limiting(self, make_provider, fake_client):
         provider = make_provider("p1", rate_limit_interval=0.2)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("OK")
         start = time.monotonic()
         await gate.complete(messages=MESSAGES, temperature=0.3)
@@ -150,7 +159,7 @@ class TestRateLimiting:
 
     async def test_rate_limiting_with_multiple_calls(self, make_provider, fake_client):
         provider = make_provider("p1", rate_limit_interval=0.1)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("OK")
         start = time.monotonic()
         for _ in range(3):
@@ -160,7 +169,7 @@ class TestRateLimiting:
 
     async def test_is_ready_reflects_rate_limiter_state(self, make_provider, fake_client):
         provider = make_provider("p1", rate_limit_interval=0.3)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         assert gate.is_ready is True
         gate._clients["p1"] = fake_client("OK")
         await gate.complete(messages=MESSAGES, temperature=0.3)
@@ -174,7 +183,7 @@ class TestRateLimiting:
 
     async def test_time_since_last_call_tracks_elapsed(self, make_provider, fake_client):
         provider = make_provider("p1", rate_limit_interval=0.2)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("OK")
         limiter = gate._limiters["p1"]
         assert isinstance(limiter, AsyncRateLimiter)
@@ -196,7 +205,7 @@ class TestClientConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider], transports=[corp_gw])
+            gate = LLMGate(providers=[provider], transports=[corp_gw], models=["p1:m1"])
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
         mock_http.assert_called_once_with(
             proxy="http://proxy.test:8080", trust_env=False, verify=True, timeout=60.0
@@ -215,7 +224,7 @@ class TestClientConstruction:
                 patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
             ):
                 mock_openai.return_value = fake_client("OK")
-                gate = LLMGate(providers=[provider])
+                gate = LLMGate(providers=[provider], models=["p1:m1"])
                 await gate.complete(messages=MESSAGES, temperature=0.3)
             mock_http.assert_called_once_with(trust_env=False, verify=True, timeout=timeout)
             assert "proxy" not in mock_http.call_args.kwargs
@@ -228,7 +237,7 @@ class TestClientConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider])
+            gate = LLMGate(providers=[provider], models=["p1:m1"])
             await gate.complete(messages=MESSAGES, temperature=0.3)
         assert mock_openai.call_args.kwargs["default_headers"] == {"X-Custom": "yes"}
 
@@ -241,7 +250,7 @@ class TestClientConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider])
+            gate = LLMGate(providers=[provider], models=["base:m1"])
             await gate.complete(messages=MESSAGES, temperature=0.3)
         kwargs = mock_openai.call_args.kwargs
         assert kwargs["base_url"] == "https://base.test/v1"
@@ -260,7 +269,7 @@ class TestTransportConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider], transports=[socks])
+            gate = LLMGate(providers=[provider], transports=[socks], models=["p1:m1"])
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
         mock_http.assert_called_once_with(
             proxy="socks5h://127.0.0.1:1080", trust_env=False, verify=True, timeout=60.0
@@ -280,7 +289,7 @@ class TestTransportConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider])
+            gate = LLMGate(providers=[provider], models=["p1:m1"])
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
         mock_http.assert_called_once_with(trust_env=False, verify=True, timeout=60.0)
         assert "proxy" not in mock_http.call_args.kwargs
@@ -312,7 +321,11 @@ class TestTransportConstruction:
                 patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
             ):
                 mock_openai.return_value = fake_client("OK")
-                gate = LLMGate(providers=[provider], transports=[transport])
+                gate = LLMGate(
+                    providers=[provider],
+                    transports=[transport],
+                    models=[f"{provider.name}:m1"],
+                )
                 await gate.complete(messages=MESSAGES, temperature=0.3)
             assert mock_http.call_args.kwargs["verify"] == expected_verify, (
                 f"{transport.name}: expected verify={expected_verify!r}"
@@ -329,7 +342,9 @@ class TestTransportConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider], transports=[lazy])
+            gate = LLMGate(
+                providers=[provider], transports=[lazy], models=["lazy-a:m1"]
+            )
             await gate.complete(messages=MESSAGES, temperature=0.3)
         assert mock_http.call_args.kwargs["proxy"] == "http://env-proxy.test:8080"
 
@@ -342,7 +357,9 @@ class TestTransportConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate_b = LLMGate(providers=[provider_b], transports=[late])
+            gate_b = LLMGate(
+                providers=[provider_b], transports=[late], models=["lazy-b:m1"]
+            )
             monkeypatch.setenv("LATE_PROXY_URL", "http://late-set.test:8080")
             await gate_b.complete(messages=MESSAGES, temperature=0.3)
         assert mock_http.call_args.kwargs["proxy"] == "http://late-set.test:8080"
@@ -367,7 +384,9 @@ class TestTransportConstruction:
         unset = make_transport("unset", type="http", url_env="UNSET_PROXY_URL")
         monkeypatch.delenv("UNSET_PROXY_URL", raising=False)
         p2 = make_provider("p2")
-        gate = LLMGate(providers=[p1, p2], transports=[unset])
+        gate = LLMGate(
+            providers=[p1, p2], transports=[unset], models=["p1:m1", "p2:m1"]
+        )
         gate._clients["p2"] = fake_client("from-p2")
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is True
@@ -379,7 +398,11 @@ class TestTransportConstruction:
         keyless = make_provider("keyless")
         monkeypatch.delenv("KEYLESS_API_KEY", raising=False)
         p1_again = make_provider("p1x", transport="unset")
-        gate_all = LLMGate(providers=[keyless, p1_again], transports=[unset])
+        gate_all = LLMGate(
+            providers=[keyless, p1_again],
+            transports=[unset],
+            models=["keyless:m1", "p1x:m1"],
+        )
         result_all = await gate_all.complete(messages=MESSAGES, temperature=0.3)
         assert result_all.ok is False
         assert result_all.error is not None
@@ -401,7 +424,9 @@ class TestTransportConstruction:
                 "Using SOCKS proxy, but the 'socksio' package is not installed."
             )
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider], transports=[socks])
+            gate = LLMGate(
+                providers=[provider], transports=[socks], models=["p1:m1"]
+            )
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is False
         assert result.error is not None
@@ -427,14 +452,18 @@ class TestTransportConstruction:
         ):
             mock_http.side_effect = socks_only
             mock_openai.return_value = fake_client("OK")
-            gate_b = LLMGate(providers=[socks_provider, direct_provider], transports=[socks])
+            gate_b = LLMGate(
+                providers=[socks_provider, direct_provider],
+                transports=[socks],
+                models=["s1:m1", "s2:m1"],
+            )
             result_b = await gate_b.complete(messages=MESSAGES, temperature=0.3)
         assert result_b.ok is True
         assert result_b.provider == "s2"
 
     async def test_client_ctor_failure_closes_built_httpx_client(self, make_provider):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         with (
             patch("llm_gate.gate.httpx.AsyncClient") as mock_http,
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
@@ -463,7 +492,9 @@ class TestTransportConstruction:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider], transports=[corp_gw])
+            gate = LLMGate(
+                providers=[provider], transports=[corp_gw], models=["p1:m1"]
+            )
             with caplog.at_level(logging.INFO, logger="llm_gate.gate"):
                 result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is True
@@ -481,7 +512,7 @@ class TestOpenAIInitialization:
             patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
         ):
             mock_openai.return_value = fake_client("OK")
-            gate = LLMGate(providers=[provider])
+            gate = LLMGate(providers=[provider], models=["p1:m1"])
             await gate.complete(messages=MESSAGES, temperature=0.3)
             await gate.complete(messages=MESSAGES, temperature=0.3)
         assert mock_openai.call_count == 1
@@ -491,7 +522,7 @@ class TestOpenAIInitialization:
     ):
         provider = make_provider("nokey")
         monkeypatch.delenv("NOKEY_API_KEY", raising=False)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["nokey:m1"])
         with pytest.raises(ProviderInitError, match="API key not available"):
             await gate._get_client(provider)
 
@@ -499,7 +530,7 @@ class TestOpenAIInitialization:
 class TestAPICalls:
     async def test_successful_call_returns_content(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("Test response content")
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is True
@@ -507,7 +538,7 @@ class TestAPICalls:
 
     async def test_call_passes_all_parameters(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("OK")
         messages = [
             {"role": "system", "content": "You are helpful"},
@@ -525,11 +556,9 @@ class TestAPICalls:
         assert kwargs["timeout"] == 60.0
         assert len(kwargs["messages"]) == 2
 
-    async def test_uses_provider_default_model_when_not_specified(
-        self, make_provider, fake_client
-    ):
-        provider = make_provider("p1", model="provider-default-model")
-        gate = LLMGate(providers=[provider])
+    async def test_first_route_model_is_used(self, make_provider, fake_client):
+        provider = make_provider("p1")
+        gate = LLMGate(providers=[provider], models=["p1:provider-default-model"])
         gate._clients["p1"] = fake_client("OK")
         await gate.complete(messages=MESSAGES, temperature=0.3)
         kwargs = gate._clients["p1"].chat.completions.create.call_args.kwargs
@@ -540,8 +569,8 @@ class TestResponseValidation:
     async def test_missing_choices_fails_and_chain_continues(
         self, make_provider, fake_client, response_ns
     ):
-        provider = make_provider("p1", fallback_models=["m2"])
-        gate = LLMGate(providers=[provider])
+        provider = make_provider("p1")
+        gate = LLMGate(providers=[provider], models=["p1:m1", "p1:m2"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = [
             SimpleNamespace(),
@@ -557,8 +586,8 @@ class TestResponseValidation:
     async def test_empty_choices_fails_and_chain_continues(
         self, make_provider, fake_client, response_ns
     ):
-        provider = make_provider("p1", fallback_models=["m2"])
-        gate = LLMGate(providers=[provider])
+        provider = make_provider("p1")
+        gate = LLMGate(providers=[provider], models=["p1:m1", "p1:m2"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = [
             SimpleNamespace(choices=[]),
@@ -574,8 +603,8 @@ class TestResponseValidation:
     async def test_none_content_fails_and_chain_continues(
         self, make_provider, fake_client, response_ns
     ):
-        provider = make_provider("p1", fallback_models=["m2"])
-        gate = LLMGate(providers=[provider])
+        provider = make_provider("p1")
+        gate = LLMGate(providers=[provider], models=["p1:m1", "p1:m2"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = [
             SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None))]),
@@ -592,7 +621,7 @@ class TestResponseValidation:
 class TestErrorHandling:
     async def test_error_includes_utc_timestamp(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = Exception("API Error")
         gate._clients["p1"] = client
@@ -604,7 +633,7 @@ class TestErrorHandling:
 
     async def test_error_includes_error_type(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = ValueError("Invalid request")
         gate._clients["p1"] = client
@@ -614,7 +643,7 @@ class TestErrorHandling:
 
     async def test_error_includes_error_message(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = Exception("Rate limit exceeded")
         gate._clients["p1"] = client
@@ -624,7 +653,7 @@ class TestErrorHandling:
 
     async def test_error_includes_provider_name(self, make_provider, fake_client):
         provider = make_provider("testprovider")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["testprovider:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = Exception("API Error")
         gate._clients["testprovider"] = client
@@ -638,7 +667,7 @@ class TestRetryLogic:
         self, make_provider, fake_client, conn_error
     ):
         provider = make_provider("p1", initial_retry_delay=0.08)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("Success")
         good = client.chat.completions.create.return_value
         client.chat.completions.create.side_effect = [conn_error(), conn_error(), good]
@@ -653,7 +682,7 @@ class TestRetryLogic:
 
     async def test_no_retry_on_auth_error(self, make_provider, fake_client, openai_error):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = openai_error(401, "Invalid API key")
         gate._clients["p1"] = client
@@ -670,7 +699,7 @@ class TestRetryLogic:
         self, make_provider, fake_client, timeout_error
     ):
         provider = make_provider("p1", max_retries=2, initial_retry_delay=0.05)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = timeout_error()
         gate._clients["p1"] = client
@@ -683,7 +712,7 @@ class TestRetryLogic:
 
     async def test_error_includes_retry_count(self, make_provider, fake_client, openai_error):
         provider = make_provider("p1", max_retries=3, initial_retry_delay=0.03)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = openai_error(500, "Internal")
         gate._clients["p1"] = client
@@ -748,7 +777,7 @@ class TestProviderInit:
         p1 = make_provider("p1")
         monkeypatch.delenv("P1_API_KEY", raising=False)
         p2 = make_provider("p2")
-        gate = LLMGate(providers=[p1, p2])
+        gate = LLMGate(providers=[p1, p2], models=["p1:m1", "p2:m1"])
         gate._clients["p2"] = fake_client("from-p2")
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is True
@@ -762,7 +791,7 @@ class TestProviderInit:
         p2 = make_provider("p2")
         monkeypatch.delenv("P1_API_KEY", raising=False)
         monkeypatch.delenv("P2_API_KEY", raising=False)
-        gate = LLMGate(providers=[p1, p2])
+        gate = LLMGate(providers=[p1, p2], models=["p1:m1", "p2:m1"])
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is False
         assert result.error is not None
@@ -772,7 +801,7 @@ class TestProviderInit:
 class TestPing:
     async def test_ping_returns_ok_result(self, make_provider, fake_client, response_ns):
         provider = make_provider("testping")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["testping:m1"])
         client = fake_client("OK")
 
         async def slow_create(**kwargs):
@@ -791,7 +820,7 @@ class TestPing:
 
     async def test_ping_returns_error_on_failure(self, make_provider, fake_client):
         provider = make_provider("testping")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["testping:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = RuntimeError("Connection refused")
         gate._clients["testping"] = client
@@ -810,7 +839,7 @@ class TestPing:
         self, make_provider, fake_client
     ):
         provider = make_provider("pingto", timeout=200.0)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["pingto:m1"])
         gate._clients["pingto"] = fake_client("OK")
         await gate.ping()
         kwargs = gate._clients["pingto"].chat.completions.create.call_args.kwargs
@@ -818,7 +847,7 @@ class TestPing:
 
     async def test_ping_timeout_floors_at_60(self, make_provider, fake_client):
         provider = make_provider("pingto", timeout=60.0)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["pingto:m1"])
         gate._clients["pingto"] = fake_client("OK")
         await gate.ping()
         kwargs = gate._clients["pingto"].chat.completions.create.call_args.kwargs
@@ -828,13 +857,13 @@ class TestPing:
 class TestConcurrencyLimiter:
     def test_semaphore_created_when_max_concurrent_set(self, make_provider):
         provider = make_provider("p1", max_concurrent=2)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         assert isinstance(gate._limiters["p1"], asyncio.Semaphore)
         assert gate._limiters["p1"]._value == 2
 
     def test_rate_limiter_created_when_no_max_concurrent(self, make_provider):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         assert isinstance(gate._limiters["p1"], AsyncRateLimiter)
 
     def test_both_limiter_types_in_multi_provider(self, make_provider):
@@ -848,7 +877,7 @@ class TestConcurrencyLimiter:
         self, make_provider, fake_client, response_ns
     ):
         provider = make_provider("p1", max_concurrent=2)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         in_flight = 0
         peak = 0
 
@@ -871,7 +900,7 @@ class TestConcurrencyLimiter:
 
     async def test_semaphore_releases_on_success(self, make_provider, fake_client):
         provider = make_provider("p1", max_concurrent=1)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("OK")
         await gate.complete(messages=MESSAGES, temperature=0.3)
         await gate.complete(messages=MESSAGES, temperature=0.3)
@@ -881,7 +910,7 @@ class TestConcurrencyLimiter:
 
     async def test_semaphore_releases_on_error(self, make_provider, fake_client):
         provider = make_provider("p1", max_concurrent=1)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = Exception("API failure")
         gate._clients["p1"] = client
@@ -904,7 +933,7 @@ class TestLifecycle:
 
     async def test_aclose_is_idempotent(self, make_provider, fake_client):
         provider = make_provider("p1")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         client = fake_client("OK")
         close = AsyncMock()
         client.close = close
@@ -939,7 +968,9 @@ class TestLifecycle:
         ):
             mock_http.side_effect = [http1, http2]
             mock_openai.side_effect = [sdk1, sdk2]
-            gate = LLMGate(providers=[p1, p2], transports=[corp])
+            gate = LLMGate(
+                providers=[p1, p2], transports=[corp], models=["p1:m1", "p2:m1"]
+            )
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is True
         assert result.provider == "p2"
@@ -975,7 +1006,9 @@ class TestLifecycle:
         ):
             mock_http.side_effect = [http3, http4]
             mock_openai.side_effect = [sdk3, sdk4]
-            gate_b = LLMGate(providers=[p1, p2], transports=[corp])
+            gate_b = LLMGate(
+                providers=[p1, p2], transports=[corp], models=["p1:m1", "p2:m1"]
+            )
             await gate_b.complete(messages=MESSAGES, temperature=0.3)
         await gate_b.aclose()  # must not raise despite both p1 closes failing
         sdk3.close.assert_awaited_once()
@@ -997,8 +1030,8 @@ class TestGuards:
         assert result.error.error_type != "AssertionError"  # not the autouse guard
 
     async def test_exhausted_side_effect_swallowed(self, make_provider, fake_client):
-        provider = make_provider("p1", fallback_models=["m2"])
-        gate = LLMGate(providers=[provider])
+        provider = make_provider("p1")
+        gate = LLMGate(providers=[provider], models=["p1:m1", "p1:m2"])
         client = fake_client("OK")
         client.chat.completions.create.side_effect = [Exception("boom")]
         gate._clients["p1"] = client
@@ -1012,7 +1045,7 @@ class TestGuards:
         self, make_provider, fake_client
     ):
         provider = make_provider("p1", max_retries=-1)
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         gate._clients["p1"] = fake_client("OK")
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is False

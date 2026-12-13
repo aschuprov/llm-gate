@@ -3,7 +3,12 @@
 # pyright: strict
 
 from llm_gate.circuit_breaker import CircuitBreaker, CircuitState
-from llm_gate.config import ProviderConfig, providers_from_dicts
+from llm_gate.config import (
+    ModelRoute,
+    ProviderConfig,
+    models_from_list,
+    providers_from_dicts,
+)
 from llm_gate.gate import LLMGate
 from llm_gate.hooks import MetricsHook, StatsHook
 from llm_gate.rate_limiter import AsyncRateLimiter
@@ -22,14 +27,16 @@ __all__ = [
     "GateConfig",
     "LLMGate",
     "MetricsHook",
+    "ModelRoute",
     "PingResult",
     "ProviderConfig",
     "StatsHook",
     "SyncLLMGate",
     "TransportConfig",
     "load_config",
+    "models_from_list",
     "providers_from_dicts",
     "transports_from_dicts",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

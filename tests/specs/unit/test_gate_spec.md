@@ -2,10 +2,13 @@
 
 ## Purpose
 
-Pin `llm_gate.gate.LLMGate`: constructor validation, multi-provider fallback, rate
-limiting, client construction kwargs, initialization errors, parameter passing, response
-validation, error result shape, retry ladder, error classification, provider-init
-fallback, ping, concurrency limiters, lifecycle (aclose) and never-raise guards.
+Pin `llm_gate.gate.LLMGate`: constructor validation, the global ordered
+`provider:model` ladder, rate limiting, client construction kwargs, initialization
+errors, parameter passing, response validation, error result shape, retry ladder,
+error classification, provider-init fallback, ping, concurrency limiters, lifecycle
+(aclose) and never-raise guards. Provider-down semantics live in
+`test_model_routing.py` (B34); this file wires explicit `models=[...]` lists at
+routing sites.
 
 ## Scope
 
@@ -47,8 +50,8 @@ fallback, ping, concurrency limiters, lifecycle (aclose) and never-raise guards.
 
 #### test_negative_cooldown_fields_raise_value_error
 - **Given** a provider with one of `terminal_cooldown_s` /
-  `unavailable_cooldown_s` / `unannounced_rate_limit_cooldown_s` set to `-1`
-  (loop over the three fields inside the test)
+  `unavailable_cooldown_s` / `unannounced_rate_limit_cooldown_s` /
+  `provider_cooldown_s` set to `-1` (loop over the four fields inside the test)
 - **When** constructed → `ValueError` naming BOTH the field and the provider.
 
 #### test_blank_transport_name_raises_value_error
@@ -72,6 +75,15 @@ fallback, ping, concurrency limiters, lifecycle (aclose) and never-raise guards.
 - **When** constructed → all three gates build and `_transports` maps names as
   configured.
 
+#### test_provider_name_with_colon_raises_value_error
+- **Given** a provider named `"p1:x"`
+- **When** constructed → `ValueError` ("must not contain ':'"): route syntax is
+  ambiguous.
+
+#### test_unknown_model_route_provider_raises_value_error
+- **Given** provider "p1" and `models=["p2:m1"]`
+- **When** constructed → `ValueError` mentioning the unknown provider.
+
 ### TestMultiProvider
 
 #### test_fallback_to_second_provider_on_failure
@@ -91,9 +103,10 @@ fallback, ping, concurrency limiters, lifecycle (aclose) and never-raise guards.
   `error.provider` in `{"p1", "p2"}`.
 
 #### test_model_override_uses_custom_model
-- **Given** one provider (model "m1")
+- **Given** one provider and `models=["p1:custom-model"]`
 - **When** `complete(..., model="custom-model")`
-- **Then** create received `model="custom-model"`.
+- **Then** the override filters the ladder to that route and create received
+  `model="custom-model"`.
 
 ### TestRateLimiting (intervals scaled per determinism rules; elapsed measured
 with time.monotonic() — WSL2 realtime can step backward under host clock sync)
@@ -243,15 +256,15 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
 - **Then** create kwargs carry model, messages (len 2), temperature, response_format,
   `timeout == 60.0`.
 
-#### test_uses_provider_default_model_when_not_specified
-- **Given** provider with `model="provider-default-model"`
+#### test_first_route_model_is_used
+- **Given** model route `p1:provider-default-model` (first route)
 - **When** `complete()` without model override
 - **Then** create kwargs `model == "provider-default-model"`.
 
 ### TestResponseValidation
 
 #### test_missing_choices_fails_and_chain_continues
-- **Given** provider m1 + fallback m2; create returns a response WITHOUT `choices`
+- **Given** routes `p1:m1`, `p1:m2`; create returns a response WITHOUT `choices`
   for m1, valid for m2
 - **When** `complete()` runs
 - **Then** `ok=True` from m2, create awaited exactly 2 times (no retry on validation
@@ -402,7 +415,7 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
   and the type is NOT "AssertionError" (cannot be the autouse fixture's guard).
 
 #### test_exhausted_side_effect_swallowed
-- **Given** a 2-model provider whose create side_effect list holds ONE error
+- **Given** routes `p1:m1`, `p1:m2`; the create side_effect list holds ONE error
   (exhausted on the second call → StopAsyncIteration)
 - **When** `complete()` runs
 - **Then** no exception escapes; result is `ok=False` with
@@ -420,10 +433,10 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
 - `complete()` NEVER raises for any input or error path — every failure is a
   `CallResult(ok=False, error=CallError(...))`.
 - Error-site taxonomy: 3 terminal (`type(e).__name__` + retry_attempts), 4 loop tail
-  ("MaxRetriesExceeded"), 5 per-provider exhaustion ("AllModelsExhausted"), 6 complete
-  exhaustion (last error or "AllProvidersFailed"), 7 init failure
-  ("ProviderInitError"), 8 unexpected exception guard (`type(e).__name__`). Sites 1-2
-  (quota) are pinned in P3.
+  ("MaxRetriesExceeded"), 5 per-route exhaustion ("AllModelsExhausted"), 6 complete
+  exhaustion (last error, or "AllProvidersFailed" when no providers are configured),
+  7 init failure ("ProviderInitError"), 8 unexpected exception guard
+  (`type(e).__name__`). Sites 1-2 (quota) are pinned in test_model_routing.
 - Retry ladder: only retryable openai errors; 429 handling precedes retryability; backoff
   `initial_retry_delay * 2**attempt ± 10%`; total attempts `max_retries + 1`.
 - Limiter (Semaphore or AsyncRateLimiter) wraps the WHOLE retry ladder per model.
@@ -462,7 +475,8 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
 | TestConcurrencyLimiter (6) | ported, async-native rewrite (executor patches deleted) |
 | TestConstructorValidation (4), TestClientConstruction (2 + 2 rewritten below), TestResponseValidation (3), permanent-4xx + unknown-warning (2), TestProviderInit (2), TestLifecycle (3), TestGuards (3) | new |
 | TestConstructorValidation transport additions (4), TestTransportConstruction (8), test_aclose_closes_owned_httpx_clients | new (T2) |
-| test_negative_cooldown_fields_raise_value_error | new (0.3.0 cooldown config) |
+| test_negative_cooldown_fields_raise_value_error | new (0.3.0 cooldown config; provider_cooldown_s added 0.4.0) |
+| test_provider_name_with_colon_raises_value_error, test_unknown_model_route_provider_raises_value_error | new (0.4.0 model routes) |
 
 T2 rewrites (semantics changes, provenance retained):
 - test_http_transport_passes_proxy_and_never_trusts_env — rewritten from

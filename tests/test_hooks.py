@@ -11,7 +11,7 @@ MESSAGES = [{"role": "user", "content": "Hello"}]
 async def test_none_hooks_success_path(make_provider, fake_client):
     """Gate constructed without hooks completes a successful call."""
     provider = make_provider("p1")
-    gate = LLMGate(providers=[provider])
+    gate = LLMGate(providers=[provider], models=["p1:m1"])
     gate._clients["p1"] = fake_client("OK")
 
     result = await gate.complete(messages=MESSAGES, temperature=0.3)
@@ -23,7 +23,7 @@ async def test_none_hooks_success_path(make_provider, fake_client):
 async def test_none_hooks_failure_path(make_provider, fake_client, conn_error):
     """None hooks on the retry and terminal-error paths never break the call."""
     provider = make_provider("p1", max_retries=1, initial_retry_delay=0.05)
-    gate = LLMGate(providers=[provider])
+    gate = LLMGate(providers=[provider], models=["p1:m1"])
     client = fake_client("OK")
     client.chat.completions.create.side_effect = conn_error()
     gate._clients["p1"] = client
@@ -38,7 +38,7 @@ async def test_success_emits_stats_event(make_provider, fake_client):
     """A successful attempt emits exactly one stats event with full attribution."""
     stats = Mock()
     provider = make_provider("p1")
-    gate = LLMGate(providers=[provider], stats_hook=stats)
+    gate = LLMGate(providers=[provider], models=["p1:m1"], stats_hook=stats)
     gate._clients["p1"] = fake_client("OK")
 
     result = await gate.complete(messages=MESSAGES, temperature=0.3, agent_type="Agent")
@@ -60,8 +60,12 @@ async def test_model_walk_emits_one_event_per_outcome(
     import time
 
     stats = Mock()
-    provider = make_provider("p1", fallback_models=["m2", "m3"])
-    gate = LLMGate(providers=[provider], stats_hook=stats)
+    provider = make_provider("p1")
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:m1", "p1:m2", "p1:m3"],
+        stats_hook=stats,
+    )
     client = fake_client("OK")
     good = client.chat.completions.create.return_value
     client.chat.completions.create.side_effect = [
@@ -86,7 +90,7 @@ async def test_retryable_error_emits_retry(make_provider, fake_client, conn_erro
     """A retryable failure triggers on_retry once (one retry) and never on_error."""
     metrics = Mock()
     provider = make_provider("p1", max_retries=2, initial_retry_delay=0.05)
-    gate = LLMGate(providers=[provider], metrics_hook=metrics)
+    gate = LLMGate(providers=[provider], models=["p1:m1"], metrics_hook=metrics)
     client = fake_client("OK")
     good = client.chat.completions.create.return_value
     client.chat.completions.create.side_effect = [conn_error(), good]
@@ -104,7 +108,7 @@ async def test_success_after_retry_emits_retry_success(make_provider, fake_clien
     """Recovery on a retry attempt triggers on_retry_success exactly once."""
     metrics = Mock()
     provider = make_provider("p1", max_retries=2, initial_retry_delay=0.05)
-    gate = LLMGate(providers=[provider], metrics_hook=metrics)
+    gate = LLMGate(providers=[provider], models=["p1:m1"], metrics_hook=metrics)
     client = fake_client("OK")
     client.chat.completions.create.side_effect = [
         conn_error(),
@@ -123,7 +127,7 @@ async def test_terminal_error_emits_error(make_provider, fake_client, openai_err
     """A terminal (permanent) failure triggers on_error once, never on_retry."""
     metrics = Mock()
     provider = make_provider("p1")
-    gate = LLMGate(providers=[provider], metrics_hook=metrics)
+    gate = LLMGate(providers=[provider], models=["p1:m1"], metrics_hook=metrics)
     client = fake_client("OK")
     client.chat.completions.create.side_effect = openai_error(401, "Invalid API key")
     gate._clients["p1"] = client
@@ -146,7 +150,12 @@ async def test_raising_hooks_swallowed_and_logged(
     metrics.on_retry.side_effect = RuntimeError("metrics hook boom")
     metrics.on_retry_success.side_effect = RuntimeError("metrics hook boom")
     provider = make_provider("p1", max_retries=2, initial_retry_delay=0.05)
-    gate = LLMGate(providers=[provider], stats_hook=stats, metrics_hook=metrics)
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:m1"],
+        stats_hook=stats,
+        metrics_hook=metrics,
+    )
     client = fake_client("OK")
     client.chat.completions.create.side_effect = [
         conn_error(),

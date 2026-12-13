@@ -37,7 +37,7 @@ async def test_default_http_module_is_httpx_with_standard_kwargs(
         patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
     ):
         mock_openai.return_value = fake_client("OK")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["p1:m1"])
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
     assert result.ok is True
     resolve.assert_called_once_with("httpx")
@@ -93,7 +93,12 @@ async def test_httpx2_module_builds_client_with_same_kwargs_and_logs_module_name
     provider = make_provider("h2p", transport="corp")
     with patch("llm_gate.gate.AsyncOpenAI") as mock_openai:
         mock_openai.return_value = fake_client("OK")
-        gate = LLMGate(providers=[provider], transports=[corp], http_module="httpx2")
+        gate = LLMGate(
+            providers=[provider],
+            transports=[corp],
+            models=["h2p:m1"],
+            http_module="httpx2",
+        )
         with caplog.at_level(logging.INFO, logger="llm_gate.gate"):
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
     assert result.ok is True
@@ -142,6 +147,7 @@ async def test_httpx2_path_never_applies_truststore(
             gate = LLMGate(
                 providers=[provider],
                 transports=[transport] if transport is not None else None,
+                models=[f"{provider.name}:m1"],
                 http_module="httpx2",
             )
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
@@ -191,6 +197,7 @@ async def test_truststore_precedence_on_httpx_path(
             gate = LLMGate(
                 providers=[provider],
                 transports=[transport] if transport is not None else None,
+                models=[f"{provider.name}:m1"],
             )
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
         assert result.ok is True
@@ -219,7 +226,7 @@ async def test_real_truststore_loader_yields_ssl_context_on_httpx_path(
         patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
     ):
         mock_openai.return_value = fake_client("OK")
-        gate = LLMGate(providers=[provider])
+        gate = LLMGate(providers=[provider], models=["ts_real:m1"])
         result = await gate.complete(messages=MESSAGES, temperature=0.3)
 
     assert result.ok is True
@@ -242,7 +249,7 @@ async def test_client_init_log_names_module_never_url(
         patch("llm_gate.gate.AsyncOpenAI") as mock_openai,
     ):
         mock_openai.return_value = fake_client("OK")
-        gate = LLMGate(providers=[provider], transports=[corp_gw])
+        gate = LLMGate(providers=[provider], transports=[corp_gw], models=["p1:m1"])
         with caplog.at_level(logging.DEBUG, logger="llm_gate.gate"):
             result = await gate.complete(messages=MESSAGES, temperature=0.3)
     assert result.ok is True

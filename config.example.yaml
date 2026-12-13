@@ -9,7 +9,7 @@
 # Load with:
 #     from llm_gate import LLMGate, load_config
 #     cfg = load_config("config.yaml")
-#     gate = LLMGate(cfg.providers, cfg.transports)
+#     gate = LLMGate(cfg.providers, cfg.transports, models=cfg.models)
 
 llm:
   # Kill switch: explicit `enabled: false` disables the whole gate and
@@ -17,13 +17,26 @@ llm:
   # Falsy-but-not-false values (0, null) do NOT disable. Default: true.
   enabled: true
 
+  # ------------------------------------------------------------------- models
+  # Global priority ladder: LIST ORDER IS PRIORITY — the first entry is tried
+  # first on every call. Each entry is "provider:model"; split on the FIRST
+  # colon only, so model ids may contain colons.
+  #
+  # QUOTE every entry. Written unquoted, `- primary: gpt-4o` is a YAML
+  # MAPPING, not a string, and parsing rejects it with a quoting hint.
+  models:
+    - "primary:gpt-4o-mini"            # priority 1 (highest)
+    - "backup:llama-3.1-8b-instruct"   # priority 2
+    - "primary:gpt-4o"                 # priority 3
+
   # ---------------------------------------------------------------- providers
-  # The chain is tried top to bottom; the first success wins. Required keys
-  # per entry: name, api_base_url, model, api_key_env.
+  # Connection settings only — providers MUST NOT contain models. Required
+  # keys per entry: name, api_base_url, api_key_env. Names must not contain
+  # ":" (the route syntax would be ambiguous).
   providers:
-    - name: primary                    # reference key used in logs and results
+    - name: primary                    # reference key used in model routes,
+                                       # logs, and results
       api_base_url: https://api.example.invalid/v1
-      model: gpt-4o-mini
       api_key_env: PRIMARY_API_KEY     # NAME of the env var holding the key;
                                        # resolved lazily at first use — never
                                        # logged, never stored in this file
@@ -33,16 +46,17 @@ llm:
       # ---- optional provider keys (defaults shown) ----
       # timeout: 60.0                  # seconds, applied to every request
       # max_retries: 2                 # retry attempts per model before the
-                                       # chain moves on
+                                       # ladder moves on to the next route
       # initial_retry_delay: 5.0       # seconds; doubles after each failure
       # rate_limit_interval: 0.0       # min seconds between request starts;
                                        # 0.0 disables pacing
       # max_concurrent: null           # parallel-request cap; supersedes
                                        # rate_limit_interval when set
-      # fallback_models:               # same-provider models to try when the
-      #   - gpt-4o                     # primary is unavailable or quota-bound
       # extra_headers:                 # sent with every request
       #   X-Custom-Header: value
+      # provider_cooldown_s: 300.0     # skip ALL of this provider's routes
+                                       # after a connection error or 5xx;
+                                       # 0 = re-probe on the next call
       # terminal_cooldown_s: 1800.0    # seconds a model is skipped after failing
                                        # its whole retry ladder; 0 = re-probe
                                        # every call — more doomed requests
@@ -55,10 +69,9 @@ llm:
       # honour_announced_quota: true   # false → announced 429 windows are
                                        # retried in-call instead of skipped
 
-    - name: backup                     # second tier of the chain: used when
-      api_base_url: https://backup.example.invalid/v1   # every primary model
-      model: llama-3.1-8b-instruct                     # failed (including its
-      api_key_env: BACKUP_API_KEY                     # fallbacks)
+    - name: backup                     # second ladder tier: its routes are
+      api_base_url: https://backup.example.invalid/v1   # tried after every
+      api_key_env: BACKUP_API_KEY                     # higher-priority route
       # transport: socks-relay        # this provider egresses directly
 
   # --------------------------------------------------------------- transports

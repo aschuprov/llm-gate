@@ -86,7 +86,6 @@ def make_provider(monkeypatch: pytest.MonkeyPatch) -> Callable[..., ProviderConf
     def factory(name: str = "p1", **kwargs: Any) -> ProviderConfig:
         monkeypatch.setenv(f"{name.upper()}_API_KEY", "test-key")
         params: dict[str, Any] = {
-            "model": "m1",
             "rate_limit_interval": 0.05,
             "max_retries": 2,
             "initial_retry_delay": 0.1,
@@ -133,7 +132,7 @@ def two_providers(
     """Two providers ("p1", "p2") on one gate, both clients pre-faked."""
     p1 = make_provider("p1")
     p2 = make_provider("p2")
-    gate = LLMGate(providers=[p1, p2])
+    gate = LLMGate(providers=[p1, p2], models=["p1:m1", "p2:m1"])
     gate._clients["p1"] = fake_client("OK-1")
     gate._clients["p2"] = fake_client("OK-2")
     return SimpleNamespace(p1=p1, p2=p2, gate=gate)

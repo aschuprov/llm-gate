@@ -1,11 +1,11 @@
 # llm-gate
 
 Quota-aware multi-provider router for OpenAI-compatible LLM endpoints.
-Routes chat-completion calls across a configurable chain of providers and
-models with free-tier quota awareness: 429 quota-window parsing, per-model
-cooldowns, model affinity, retry ladders with jittered backoff, per-provider
-rate limiting / concurrency caps, and per-provider transport routing
-(direct / HTTP proxy / SOCKS5).
+Routes chat-completion calls down one global, ordered `provider:model`
+priority ladder with free-tier quota awareness: 429 quota-window parsing,
+per-model cooldowns, provider-down short-circuit with recovery, retry ladders
+with jittered backoff, per-provider rate limiting / concurrency caps, and
+per-provider transport routing (direct / HTTP proxy / SOCKS5).
 
 Changing environments — e.g. pointing everything at a corporate
 OpenAI-compatible gateway — is a config-only change.
@@ -28,7 +28,7 @@ import asyncio
 from llm_gate import LLMGate, load_config
 
 cfg = load_config("config.yaml")
-gate = LLMGate(cfg.providers, cfg.transports)
+gate = LLMGate(cfg.providers, cfg.transports, models=cfg.models)
 
 
 async def main() -> None:
@@ -48,8 +48,9 @@ asyncio.run(main())
 
 `complete()` never raises: every failure path lands in `CallResult.error`.
 On success the winning `provider` / `model` are reported; on quota exhaustion
-the failing model is skipped until the announced window ends and the chain
-(fallbacks, then next provider) takes over.
+the failing route is skipped until the announced window ends and the walk
+continues down the ladder. `complete(model="...")` restricts the walk to the
+configured routes carrying that model id (an unlisted model is not callable).
 
 Before serving traffic, run the no-network preflight: `gate.validate()`
 returns a list of configuration problems — unset API-key env vars, proxy URL
@@ -59,21 +60,54 @@ reads the environment but never writes it, builds no clients, and touches
 no network. Constructor-level mistakes (blank/duplicate names, unknown
 transport references) still raise at construction.
 
-A fully commented template covering every provider and transport option ships
-in [`config.example.yaml`](config.example.yaml).
+A fully commented template covering every provider, model-route, and transport
+option ships in [`config.example.yaml`](config.example.yaml).
 
-## Corporate gateway: a 4-key provider
+## Model priority
+
+Model selection is one global, ordered list. **List order is priority** — the
+first entry is tried first on every call; there is no per-provider model chain
+and no affinity. Each entry is `"<provider>:<model>"`, split on the FIRST
+colon only, so model ids may contain colons:
+
+```yaml
+llm:
+  providers:
+    - name: p1
+      api_base_url: https://a.example.invalid/v1
+      api_key_env: P1_KEY
+    - name: p2
+      api_base_url: https://b.example.invalid/v1
+      api_key_env: P2_KEY
+  models:
+    - "p1:fast-model"     # priority 1
+    - "p2:strong-model"   # priority 2
+    - "p1:vendor:cheap"   # priority 3; model id "vendor:cheap"
+```
+
+Quote every entry: unquoted `- p1: fast-model` is a YAML mapping and is
+rejected with a quoting hint. Provider ids must not contain `:`.
+
+A provider that is **totally unreachable** — `APIConnectionError` (DNS
+failure, refused connection, unreachable base URL) or any HTTP 5xx on the
+final retry-ladder error — is skipped for ALL of its routes for the rest of
+the call and for `provider_cooldown_s` seconds (default 300; `0` re-probes on
+the next call). `APITimeoutError` is different: it stays a per-model terminal
+failure, since timeouts can be model-specific load.
+
+## Corporate gateway: a 3-key provider
 
 Any OpenAI-compatible endpoint (corporate gateway, vLLM, Ollama, LiteLLM
-proxy) needs exactly four keys:
+proxy) needs exactly three connection keys, plus a route in `models:`:
 
 ```yaml
 llm:
   providers:
     - name: corp-gw
       api_base_url: https://llm-gw.corp.example/v1
-      model: gpt-4o-mini
       api_key_env: CORP_LLM_API_KEY   # env var NAME; key read at first use, cached
+  models:
+    - "corp-gw:gpt-4o-mini"
 ```
 
 Optional keys and their defaults:
@@ -81,13 +115,13 @@ Optional keys and their defaults:
 | Key | Default | Meaning |
 |---|---|---|
 | `timeout` | `60.0` | per-attempt HTTP timeout, seconds |
-| `max_retries` | `2` | retries per model before the chain moves on |
+| `max_retries` | `2` | retries per model before the ladder moves on |
 | `initial_retry_delay` | `5.0` | first backoff; doubles per attempt (±10% jitter) |
 | `rate_limit_interval` | `0.0` | min seconds between this provider's attempts |
 | `max_concurrent` | `None` | parallel-request cap (supersedes `rate_limit_interval`) |
 | `transport` | `None` | name of a transport to route this provider's egress; omitted → direct |
-| `fallback_models` | `[]` | same-class models to walk when the primary is quota-dead |
 | `extra_headers` | `{}` | headers added to every request to this provider |
+| `provider_cooldown_s` | `300.0` | seconds ALL of this provider's routes are skipped after a connection error or 5xx; `0` re-probes on the next call |
 | `terminal_cooldown_s` | `1800.0` | seconds a model is skipped after exhausting its whole retry ladder; `0` re-probes every call (more doomed requests against a dead model) |
 | `unavailable_cooldown_s` | `21600.0` | skip window for a 403/404 dead catalog entry; `0` = same trade-off |
 | `unannounced_rate_limit_cooldown_s` | `3600.0` | skip window for a 429 without an announced retry delay; `0` = same trade-off |
@@ -96,10 +130,11 @@ Optional keys and their defaults:
 Unknown keys inside a provider entry are rejected at parse time (typo
 protection); the loader injects no defaults and no fallback providers.
 
-Cooldown state is in-memory and per gate instance (keyed `provider:model`):
-a gate constructed per run starts with clean windows. A long-lived gate can
-call `gate.reset_cooldowns()` to clear all quota-skip windows at once —
-model affinity (the last-good model per provider) is deliberately kept.
+Cooldown state is in-memory and per gate instance: per-model windows are keyed
+`provider:model`, provider-down windows by provider name. A gate constructed
+per run starts with clean windows. A long-lived gate can call
+`gate.reset_cooldowns()` to clear ALL windows (per-model and per-provider) at
+once.
 
 ## Transports
 
@@ -111,9 +146,10 @@ llm:
   providers:
     - name: openai
       api_base_url: https://api.openai.com/v1
-      model: gpt-4o-mini
       api_key_env: OPENAI_API_KEY
       transport: socks-relay          # omitted → direct
+  models:
+    - "openai:gpt-4o-mini"
   transports:
     - name: corp-gw
       type: http
@@ -135,7 +171,7 @@ llm:
 `http` accepts `http://`/`https://` URLs; `socks5` accepts `socks5://`/`socks5h://`
 (socks5h resolves DNS at the relay — recommended). socks5 transports need the
 `[socks]` extra: a missing install fails that provider's initialization and the
-chain falls through to the next provider. Transport URLs are never logged.
+walk moves on to the next route. Transport URLs are never logged.
 
 > **Breaking (0.2.0):** ambient `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`
 > environment variables are NO LONGER honored — every route is explicit and
@@ -143,6 +179,13 @@ chain falls through to the next provider. Transport URLs are never logged.
 > with `url_env: HTTPS_PROXY` instead. Also breaking: `load_providers()` →
 > `load_config()` (returns `GateConfig`), and the provider `proxy:` key →
 > `transport:` name reference.
+
+> **Breaking (0.4.0):** providers are connection-only — the provider `model`
+> and `fallback_models` keys are removed; declare the priority ladder in the
+> top-level `llm.models` list. Model affinity is removed: every call walks
+> the list top to bottom. `complete(model=...)` now filters the configured
+> routes (an unlisted model returns `AllModelsExhausted`). Provider-down
+> short-circuiting and `provider_cooldown_s` are new.
 
 ## HTTP client module & TLS
 
@@ -152,7 +195,9 @@ it to the OpenAI SDK via `http_client=`. Which client implementation gets
 built is an explicit constructor choice:
 
 ```python
-gate = LLMGate(cfg.providers, cfg.transports, http_module="httpx2")
+gate = LLMGate(
+    cfg.providers, cfg.transports, models=cfg.models, http_module="httpx2"
+)
 ```
 
 `http_module` accepts `"httpx"` (default) or `"httpx2"`; anything else — or
@@ -201,7 +246,7 @@ from llm_gate import SyncLLMGate, load_config
 
 cfg = load_config("config.yaml")
 
-with SyncLLMGate(cfg.providers, cfg.transports) as gate:
+with SyncLLMGate(cfg.providers, cfg.transports, models=cfg.models) as gate:
     result = gate.complete(
         messages=[{"role": "user", "content": "Say OK"}],
         temperature=0.0,
@@ -210,7 +255,7 @@ with SyncLLMGate(cfg.providers, cfg.transports) as gate:
         print(result.error.error_type, result.error.error)
 ```
 
-The constructor takes the same providers/transports/hooks/`http_module`
+The constructor takes the same providers/transports/models/hooks/`http_module`
 arguments as `LLMGate` (plus `thread_name` for diagnostics) and blocks
 until the inner gate is ready — construction errors surface on the calling
 thread. `complete()` blocks the calling thread until the call resolves
@@ -256,8 +301,9 @@ not depend on either hook.
 
 ## Health check
 
-`await gate.ping()` walks every provider and model (cooldown-skipped models
-are listed in the error text), bypassing limiters — use it for startup checks.
+`await gate.ping()` walks the global model priority list (quota- and
+provider-down-skipped routes are listed in the error text), bypassing
+limiters — use it for startup checks.
 `gate.is_ready` / `gate.time_since_last_call` expose limiter state for probes.
 
 ## Bundled utilities

@@ -98,7 +98,7 @@ contract points (per-attempt stats, retry, retry-success, terminal error).
 
 - Recovery on the first attempt (attempt 0) emits `on_retry_success` zero times.
 - A model skipped by cooldown produces no stats event (covered in test_model_walk
-  semantics; deep pinned in P3 test_model_fallback.py).
+  semantics; deep pinned in test_model_routing.py).
 
 ## Provenance
 

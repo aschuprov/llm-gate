@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from llm_gate import LLMGate, load_config
+from llm_gate import LLMGate, ModelRoute, load_config
 
 # Production config.yaml `llm:` section SHAPE with sanitized values: a top-level
-# sibling key, `enabled`, an ignored `circuit_breaker` sub-key, 2 providers
-# (gateway routed via a transport + tuning fields and fallback_models; relay
-# minimal) and a transports: section. Hosts are *.example.invalid; env-var
+# sibling key, `enabled`, an ignored `circuit_breaker` sub-key, 2 connection-only
+# providers (gateway routed via a transport; relay minimal), an ordered models
+# priority list, and a transports section. Hosts are *.example.invalid; env-var
 # names and model names are generic.
 HAPPY_YAML = """\
 scraping:
@@ -28,10 +28,6 @@ llm:
   providers:
     - name: gateway
       api_base_url: https://gateway.example.invalid/v1
-      model: primary-a
-      fallback_models:
-        - fallback-a1
-        - fallback-a2
       api_key_env: GATEWAY_API_KEY
       timeout: 60
       max_retries: 2
@@ -40,8 +36,11 @@ llm:
       transport: corp-gw
     - name: relay
       api_base_url: https://relay.example.invalid/v1
-      model: relay-m
       api_key_env: RELAY_API_KEY
+  models:
+    - "gateway:primary-a"
+    - "relay:relay-m"
+    - "gateway:vendor:model-v2"
   transports:
     - name: corp-gw
       type: http
@@ -55,7 +54,6 @@ llm:
 REQUIRED_FIELDS = (
     "name: gateway",
     "api_base_url: https://gateway.example.invalid/v1",
-    "model: primary-a",
     "api_key_env: GATEWAY_API_KEY",
 )
 
@@ -87,8 +85,6 @@ def test_load_config_happy_path_with_sibling_keys(
     gateway, relay = cfg.providers
     assert gateway.name == "gateway"
     assert gateway.api_base_url == "https://gateway.example.invalid/v1"
-    assert gateway.model == "primary-a"
-    assert gateway.fallback_models == ["fallback-a1", "fallback-a2"]
     assert gateway.api_key_env == "GATEWAY_API_KEY"
     assert gateway.timeout == 60.0
     assert gateway.max_retries == 2
@@ -97,9 +93,14 @@ def test_load_config_happy_path_with_sibling_keys(
     assert gateway.transport == "corp-gw"
     assert relay.name == "relay"
     assert relay.api_base_url == "https://relay.example.invalid/v1"
-    assert relay.model == "relay-m"
     assert relay.api_key_env == "RELAY_API_KEY"
     assert relay.transport is None
+
+    assert cfg.models == [
+        ModelRoute(provider="gateway", model="primary-a"),
+        ModelRoute(provider="relay", model="relay-m"),
+        ModelRoute(provider="gateway", model="vendor:model-v2"),
+    ]
 
     corp_gw, socks_relay = cfg.transports
     assert corp_gw.name == "corp-gw"
@@ -121,6 +122,8 @@ def test_load_config_disabled_returns_empty_gate_config(tmp_path: Path) -> None:
         "  providers:\n"
         "    - name: gateway\n"
         "      bogus_key: 1\n"
+        "  models:\n"
+        "    - bogus\n"
         "  transports:\n"
         "    - name: t1\n"
         "      type: http\n"
@@ -132,6 +135,7 @@ def test_load_config_disabled_returns_empty_gate_config(tmp_path: Path) -> None:
 
     assert cfg.providers == []
     assert cfg.transports == []
+    assert cfg.models == []
 
     # Falsy-but-not-false values do NOT disable (strict `is False` semantics):
     # 0 (int) and null (None) leave the gate enabled and providers parsed.
@@ -151,6 +155,7 @@ def test_load_config_missing_llm_section_returns_empty(tmp_path: Path) -> None:
 
     assert cfg.providers == []
     assert cfg.transports == []
+    assert cfg.models == []
 
     # Empty or comment-only document: safe_load returns None -> empty config.
     for content in ("", "# comment only\n"):
@@ -159,9 +164,45 @@ def test_load_config_missing_llm_section_returns_empty(tmp_path: Path) -> None:
 
         assert cfg.providers == []
         assert cfg.transports == []
+        assert cfg.models == []
 
     with pytest.raises(FileNotFoundError):
         load_config(tmp_path / "nope.yaml")
+
+
+def test_load_config_parses_models_section(tmp_path: Path) -> None:
+    """llm.models preserves order and splits only the first colon."""
+    config = write_config(
+        tmp_path,
+        entry_config(list(REQUIRED_FIELDS))
+        + "  models:\n"
+        + '    - "gateway:first"\n'
+        + '    - "gateway:vendor:second"\n',
+    )
+
+    cfg = load_config(config)
+
+    assert cfg.models == [
+        ModelRoute(provider="gateway", model="first"),
+        ModelRoute(provider="gateway", model="vendor:second"),
+    ]
+
+
+def test_load_config_flags_unquoted_model_mapping(tmp_path: Path) -> None:
+    """An unquoted '- gateway: gpt' becomes a mapping; the loader must explain."""
+    config = write_config(
+        tmp_path,
+        entry_config(list(REQUIRED_FIELDS))
+        + "  models:\n"
+        + "    - gateway: gpt\n",
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        load_config(config)
+
+    message = str(excinfo.value)
+    assert "quote" in message
+    assert "provider:model" in message
 
 
 def test_load_config_unknown_provider_key_raises(tmp_path: Path) -> None:
@@ -175,7 +216,7 @@ def test_load_config_unknown_provider_key_raises(tmp_path: Path) -> None:
 
 
 def test_load_config_missing_required_key_raises(tmp_path: Path) -> None:
-    keys = ("name", "api_base_url", "model", "api_key_env")
+    keys = ("name", "api_base_url", "api_key_env")
 
     for index, key in enumerate(keys):
         fields = list(REQUIRED_FIELDS[:index]) + list(REQUIRED_FIELDS[index + 1 :])
@@ -188,12 +229,13 @@ def test_load_config_missing_required_key_raises(tmp_path: Path) -> None:
 
 
 def test_load_config_optional_defaults(tmp_path: Path) -> None:
-    """Loader applies NO default fill; missing transports section -> []."""
+    """Loader applies NO default fill; missing models/transports -> []."""
     config = write_config(tmp_path, entry_config(list(REQUIRED_FIELDS)))
 
     cfg = load_config(config)
 
     assert cfg.transports == []
+    assert cfg.models == []
     (provider,) = cfg.providers
     assert provider.timeout == 60.0
     assert provider.max_retries == 2
@@ -201,7 +243,7 @@ def test_load_config_optional_defaults(tmp_path: Path) -> None:
     assert provider.rate_limit_interval == 0.0
     assert provider.max_concurrent is None
     assert provider.transport is None
-    assert provider.fallback_models == []
+    assert provider.provider_cooldown_s == 300.0
     assert provider.extra_headers == {}
 
     # An explicit empty transports: section is the same as no section at all.
@@ -220,7 +262,6 @@ def test_load_config_unknown_transport_key_raises(tmp_path: Path) -> None:
         "  providers:\n"
         "    - name: gateway\n"
         "      api_base_url: https://gateway.example.invalid/v1\n"
-        "      model: primary-a\n"
         "      api_key_env: GATEWAY_API_KEY\n"
         "  transports:\n"
         "    - name: corp-gw\n"
@@ -243,18 +284,40 @@ def test_load_config_unknown_transport_reference_surfaces_at_gate_init(tmp_path:
         "  providers:\n"
         "    - name: gateway\n"
         "      api_base_url: https://gateway.example.invalid/v1\n"
-        "      model: primary-a\n"
         "      api_key_env: GATEWAY_API_KEY\n"
-        "      transport: nope\n",
+        "      transport: nope\n"
+        "  models:\n"
+        '    - "gateway:m1"\n',
     )
 
     cfg = load_config(config)
 
     assert cfg.providers[0].transport == "nope"
     assert cfg.transports == []
+    assert cfg.models == [ModelRoute(provider="gateway", model="m1")]
 
     with pytest.raises(ValueError) as excinfo:
-        LLMGate(cfg.providers, cfg.transports)
+        LLMGate(cfg.providers, cfg.transports, models=cfg.models)
 
     assert "gateway" in str(excinfo.value)
     assert "nope" in str(excinfo.value)
+
+
+def test_example_config_template_matches_current_schema() -> None:
+    """The shipped template parses, routes resolve, and new-feature docs exist."""
+    template = Path(__file__).resolve().parents[1] / "config.example.yaml"
+
+    cfg = load_config(template)
+
+    assert [p.name for p in cfg.providers] == ["primary", "backup"]
+    assert cfg.models == [
+        ModelRoute(provider="primary", model="gpt-4o-mini"),
+        ModelRoute(provider="backup", model="llama-3.1-8b-instruct"),
+        ModelRoute(provider="primary", model="gpt-4o"),
+    ]
+    gate = LLMGate(cfg.providers, cfg.transports, models=cfg.models)
+    assert gate.models == cfg.models  # every route references a real provider
+
+    text = template.read_text(encoding="utf-8")
+    for hint in ("LIST ORDER IS PRIORITY", "QUOTE every entry", "provider_cooldown_s"):
+        assert hint in text, f"config.example.yaml must document {hint!r}"
