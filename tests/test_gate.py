@@ -1,9 +1,11 @@
 """Tests for llm_gate.gate.LLMGate: routing, retries, classification, ping, limits."""
 
 import asyncio
+import logging
 import time
 from datetime import timezone
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -104,6 +106,66 @@ class TestConstructorValidation:
     def test_unknown_model_route_provider_raises_value_error(self, make_provider):
         with pytest.raises(ValueError, match="unknown provider"):
             LLMGate(providers=[make_provider("p1")], models=["p2:m1"])
+
+    def test_invalid_reasoning_effort_map_raises_value_error(self, make_provider):
+        provider = make_provider("p1")
+        bad_maps: list[Any] = [["low"], {"m1": 1}, {"m1": ""}]
+
+        for bad_map in bad_maps:
+            with pytest.raises(ValueError, match="reasoning_effort_by_model"):
+                LLMGate(
+                    providers=[provider],
+                    models=["p1:m1"],
+                    reasoning_effort_by_model=bad_map,
+                )
+
+    def test_reasoning_effort_map_defaults_to_empty_storage(
+        self, make_provider, caplog
+    ):
+        provider = make_provider("p1")
+        with caplog.at_level(logging.WARNING, logger="llm_gate.gate"):
+            omitted = LLMGate(providers=[provider], models=["p1:m1"])
+            explicit_none = LLMGate(
+                providers=[provider], models=["p1:m1"], reasoning_effort_by_model=None
+            )
+
+        assert not [
+            record
+            for record in caplog.records
+            if "match no configured model" in record.getMessage()
+        ]
+        assert omitted.reasoning_effort_by_model == {}
+        assert explicit_none.reasoning_effort_by_model == {}
+        assert (
+            omitted.reasoning_effort_by_model
+            is not explicit_none.reasoning_effort_by_model
+        )
+
+        source = {"m1": "low"}
+        gate = LLMGate(
+            providers=[provider], models=["p1:m1"], reasoning_effort_by_model=source
+        )
+        source["m2"] = "high"
+        assert gate.reasoning_effort_by_model == {"m1": "low"}
+
+    def test_unused_reasoning_effort_map_keys_warn(self, make_provider, caplog):
+        provider = make_provider("p1")
+        with caplog.at_level(logging.WARNING, logger="llm_gate.gate"):
+            gate = LLMGate(
+                providers=[provider],
+                models=["p1:m1"],
+                reasoning_effort_by_model={"m1": "low", "typo-model": "high"},
+            )
+
+        assert gate.reasoning_effort_by_model == {"m1": "low", "typo-model": "high"}
+        warnings = [
+            record
+            for record in caplog.records
+            if "match no configured model" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert warnings[0].levelno == logging.WARNING
+        assert "['typo-model']" in warnings[0].getMessage()
 
 
 class TestMultiProvider:

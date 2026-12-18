@@ -4,9 +4,11 @@ Spec: tests/specs/unit/test_types_spec.md
 """
 
 import dataclasses
+import inspect
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from openai.resources.chat.completions import AsyncCompletions
 
 import llm_gate
 from llm_gate.circuit_breaker import CircuitBreaker, CircuitState
@@ -163,4 +165,10 @@ def test_public_exports() -> None:
     for name, obj in expected.items():
         assert getattr(llm_gate, name) is obj
     assert "load_providers" not in llm_gate.__all__
-    assert llm_gate.__version__ == "0.4.0"
+    assert llm_gate.__version__ == "0.5.0"
+
+
+def test_openai_sdk_supports_reasoning_effort() -> None:
+    """The declared openai floor exposes reasoning_effort on the async path."""
+    parameters = inspect.signature(AsyncCompletions.create).parameters
+    assert "reasoning_effort" in parameters

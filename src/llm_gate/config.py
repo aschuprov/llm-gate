@@ -5,7 +5,7 @@
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
-from typing import Any
+from typing import Any, cast
 
 
 @dataclass
@@ -164,3 +164,40 @@ def models_from_list(raw: Sequence[Any]) -> list[ModelRoute]:
         seen.add(key)
         routes.append(route)
     return routes
+
+
+def reasoning_effort_by_model_from_any(raw: Any) -> dict[str, str] | None:
+    """Validate a per-model reasoning-effort map; ``None`` stays ``None``.
+
+    Accepts ``None`` (feature disabled) or a mapping of plain model id to
+    provider-specific effort string. Keys and values are stored verbatim —
+    exact model-id matching and provider vocabulary passthrough (no enum, no
+    case/whitespace normalisation). The result is always a NEW dict, so the
+    caller's mapping can never change routing mid-flight.
+
+    Raises:
+        ValueError: On a non-mapping value, a non-string/blank model id, or a
+            non-string/blank effort level. Entries are checked in insertion
+            order, so the first bad entry raises deterministically.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"reasoning_effort_by_model must be a mapping of model id to "
+            f"effort level, got {type(raw).__name__}"
+        )
+    result: dict[str, str] = {}
+    for key, value in cast(dict[Any, Any], raw).items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"reasoning_effort_by_model: model id {key!r} must be a "
+                f"non-empty string"
+            )
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"reasoning_effort_by_model: effort for model {key!r} must be "
+                f"a non-empty string, got {value!r}"
+            )
+        result[key] = value
+    return result

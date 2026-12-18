@@ -12,6 +12,7 @@ from llm_gate.config import (
     ProviderConfig,
     models_from_list,
     providers_from_dicts,
+    reasoning_effort_by_model_from_any,
 )
 
 REQUIRED_ONLY = {
@@ -268,3 +269,47 @@ def test_models_from_list_rejects_duplicate_route() -> None:
         ModelRoute(provider="p1", model="m1"),
         ModelRoute(provider="p2", model="m1"),
     ]
+
+
+def test_reasoning_effort_map_passes_through_copy() -> None:
+    raw = {"m1": "low", "m2": " high "}
+
+    result = reasoning_effort_by_model_from_any(raw)
+
+    # verbatim passthrough: no enum, no case/whitespace normalisation
+    assert result == {"m1": "low", "m2": " high "}
+    assert result is not raw
+    assert reasoning_effort_by_model_from_any({}) == {}
+
+    assert result is not None
+    result["m3"] = "medium"
+    assert raw == {"m1": "low", "m2": " high "}
+
+
+def test_reasoning_effort_map_none_returns_none() -> None:
+    assert reasoning_effort_by_model_from_any(None) is None
+
+
+def test_reasoning_effort_map_rejects_invalid_shape() -> None:
+    bad_cases: list[object] = [
+        [],
+        1,
+        "low",
+        {1: "low"},
+        {"m1": 1},
+        {"m1": None},
+        {"": "low"},
+        {"  ": "low"},
+        {"m1": ""},
+        {"m1": "  "},
+    ]
+
+    for raw in bad_cases:
+        with pytest.raises(ValueError) as excinfo:
+            reasoning_effort_by_model_from_any(raw)
+        assert "reasoning_effort_by_model" in str(excinfo.value)
+
+    # insertion order decides: the FIRST bad entry is the one reported
+    with pytest.raises(ValueError) as excinfo:
+        reasoning_effort_by_model_from_any({"good": "low", 2: "late-bad"})
+    assert "model id 2" in str(excinfo.value)

@@ -9,7 +9,8 @@
 # Load with:
 #     from llm_gate import LLMGate, load_config
 #     cfg = load_config("config.yaml")
-#     gate = LLMGate(cfg.providers, cfg.transports, models=cfg.models)
+#     gate = LLMGate(cfg.providers, cfg.transports, models=cfg.models,
+#                    reasoning_effort_by_model=cfg.reasoning_effort_by_model)
 
 llm:
   # Kill switch: explicit `enabled: false` disables the whole gate and
@@ -28,6 +29,20 @@ llm:
     - "primary:gpt-4o-mini"            # priority 1 (highest)
     - "backup:llama-3.1-8b-instruct"   # priority 2
     - "primary:gpt-4o"                 # priority 3
+
+  # ------------------------------------------- reasoning_effort_by_model
+  # Optional per-model reasoning effort: plain model id -> provider-specific
+  # effort string (e.g. low / medium / high — passed through verbatim, no
+  # enum check). Applied only to mapped routes, and only when the caller
+  # passes NO explicit `reasoning_effort=` kwarg: an explicit value wins, and
+  # `reasoning_effort=None` omits the field entirely (never sends null).
+  # Unmapped models never receive it. A 400 is a permanent per-model failure,
+  # so the ladder falls through to the next route. NOT applied by ping().
+  # Only set entries for models whose endpoint accepts the parameter — an
+  # unsupported value is a 400 and that route is skipped.
+  #
+  # reasoning_effort_by_model:            # default: not set = feature off
+  #   gpt-4o-mini: low        # plain model id, exactly as in `models:` above
 
   # ---------------------------------------------------------------- providers
   # Connection settings only — providers MUST NOT contain models. Required

@@ -18,7 +18,7 @@ routing sites.
   construction is pinned by patching BOTH `llm_gate.gate.AsyncOpenAI` and
   `llm_gate.gate.httpx.AsyncClient`; the autouse guard blocks both; an inner patch
   inside the test body wins.
-- 74 tests (39 ported + 35 new). No parametrize — multi-case checks loop inside a test.
+- 79 tests (39 ported + 40 new). No parametrize — multi-case checks loop inside a test.
 
 ## Preconditions
 
@@ -83,6 +83,32 @@ routing sites.
 #### test_unknown_model_route_provider_raises_value_error
 - **Given** provider "p1" and `models=["p2:m1"]`
 - **When** constructed → `ValueError` mentioning the unknown provider.
+
+#### test_invalid_reasoning_effort_map_raises_value_error
+- **Given** invalid `reasoning_effort_by_model` values looped inside the test:
+  a non-mapping (`["low"]`), a non-string effort (`{"m1": 1}`), and a blank
+  effort (`{"m1": ""}`)
+- **When** `LLMGate(providers, models=["p1:m1"], reasoning_effort_by_model=...)`
+  is constructed
+- **Then** each raises `ValueError` naming `reasoning_effort_by_model` (bad map
+  entries fail fast at the constructor; `validate()` is not extended).
+
+#### test_reasoning_effort_map_defaults_to_empty_storage
+- **Given** one gate built without the kwarg and one built with an explicit
+  `reasoning_effort_by_model=None`
+- **When** constructed
+- **Then** both expose `reasoning_effort_by_model == {}` as distinct dicts
+- **And** neither construction emits the unused-key warning (no map, no
+  warning)
+- **And** (same test) a caller-provided mapping is copied: mutating the input
+  after construction leaves the gate's storage unchanged.
+
+#### test_unused_reasoning_effort_map_keys_warn
+- **Given** caplog at WARNING on `llm_gate.gate`; a gate with `models=["p1:m1"]`
+  and `reasoning_effort_by_model={"m1": "low", "typo-model": "high"}`
+- **When** constructed
+- **Then** construction succeeds and exactly ONE WARNING lists the unused key
+  `typo-model` (typo guard; never fails construction).
 
 ### TestMultiProvider
 
@@ -447,6 +473,10 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
 - `ProviderInitError` (api key, url_env, socks) never escapes `complete()`.
 - A transport is never a fallback tier — recovery stays provider-level.
 - One owned httpx client per provider, closed exactly once by `aclose`.
+- `reasoning_effort_by_model` is validated at construction (fail fast) and
+  stored as a fresh dict (`None` → `{}`); keys matching no configured route
+  emit one WARNING and never fail construction. Request application lands with
+  the routing tests (Phase 2 / B35).
 
 ## Edge cases
 
@@ -477,6 +507,7 @@ with time.monotonic() — WSL2 realtime can step backward under host clock sync)
 | TestConstructorValidation transport additions (4), TestTransportConstruction (8), test_aclose_closes_owned_httpx_clients | new (T2) |
 | test_negative_cooldown_fields_raise_value_error | new (0.3.0 cooldown config; provider_cooldown_s added 0.4.0) |
 | test_provider_name_with_colon_raises_value_error, test_unknown_model_route_provider_raises_value_error | new (0.4.0 model routes) |
+| test_invalid_reasoning_effort_map_raises_value_error, test_reasoning_effort_map_defaults_to_empty_storage, test_unused_reasoning_effort_map_keys_warn | new (0.5.0 per-model reasoning effort) |
 
 T2 rewrites (semantics changes, provenance retained):
 - test_http_transport_passes_proxy_and_never_trusts_env — rewritten from

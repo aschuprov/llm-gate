@@ -1,4 +1,4 @@
-"""Model-priority and quota-semantics tests for LLMGate (B1-B7, B11, B12, B14, B31, B34).
+"""Model-priority and quota-semantics tests for LLMGate (B1-B7, B11, B12, B14, B31, B34, B35).
 
 Covers: quota-retry-delay parsing, the global ordered ``provider:model`` walk
 (quota-exhausted routes skipped until their window expires), explicit model
@@ -6,7 +6,9 @@ overrides, dead-catalog (403/404) and terminal-failure cooldowns, announced vs
 unannounced 429 decision path (error sites 1-2), provider-down short-circuit on
 connection errors / 5xx with per-provider cooldown recovery, limiter scope
 across the retry ladder, and ping()'s global walk. Also the configurable
-cooldown windows, zero-cooldown re-probe semantics, and reset_cooldowns().
+cooldown windows, zero-cooldown re-probe semantics, reset_cooldowns(), and
+per-route ``reasoning_effort`` application (map / explicit override /
+explicit ``None`` opt-out / ping exclusion).
 """
 
 import asyncio
@@ -915,7 +917,11 @@ class TestPingChain:
 
     async def test_ping_uses_minimal_params(self, make_provider, fake_client):
         provider = make_provider("p1", timeout=160.0, max_retries=0)
-        gate = LLMGate(providers=[provider], models=["p1:m1"])
+        gate = LLMGate(
+            providers=[provider],
+            models=["p1:m1"],
+            reasoning_effort_by_model={"m1": "low"},
+        )
         client = fake_client("OK")
         gate._clients["p1"] = client
 
@@ -923,7 +929,183 @@ class TestPingChain:
 
         assert result.ok is True
         kwargs = client.chat.completions.create.call_args.kwargs
+        assert "reasoning_effort" not in kwargs
         assert kwargs["max_tokens"] == 3
         assert kwargs["temperature"] == 0.0
         assert kwargs["timeout"] == 80.0  # max(60, 160 * 0.5)
         assert kwargs["messages"] == [{"role": "user", "content": "Respond with OK"}]
+
+
+# ---------------------------------------------------------------------------
+# Per-model reasoning effort (B35)
+# ---------------------------------------------------------------------------
+
+
+async def test_mapped_model_receives_reasoning_effort(make_provider, fake_client):
+    provider = make_provider("p1", max_retries=0)
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:m1"],
+        reasoning_effort_by_model={"m1": "low"},
+    )
+    client = fake_client("OK")
+    gate._clients["p1"] = client
+
+    result = await gate.complete(MESSAGES, 0.0)
+
+    assert result.ok is True
+    call = client.chat.completions.create.call_args_list[0]
+    assert call.kwargs["reasoning_effort"] == "low"
+
+
+async def test_unmapped_model_in_same_walk_gets_no_field(
+    make_provider, fake_client, openai_error, response_ns
+):
+    provider = make_provider("p1", max_retries=0)
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:a", "p1:b"],
+        reasoning_effort_by_model={"a": "low"},
+    )
+    client = fake_client("OK")
+    client.chat.completions.create.side_effect = [
+        openai_error(401, "bad key"),
+        response_ns("ok"),
+    ]
+    gate._clients["p1"] = client
+
+    result = await gate.complete(MESSAGES, 0.0)
+
+    assert result.ok is True
+    assert result.model == "b"
+    calls = client.chat.completions.create.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in calls[1].kwargs
+
+
+async def test_no_map_leaves_create_params_unchanged(make_provider, fake_client):
+    provider = make_provider("p1", max_retries=0)
+    gate = LLMGate(providers=[provider], models=["p1:m1"])
+    client = fake_client("OK")
+    gate._clients["p1"] = client
+
+    result = await gate.complete(MESSAGES, 0.0)
+
+    assert result.ok is True
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert set(kwargs) == {"model", "messages", "temperature", "timeout"}
+
+
+async def test_explicit_kwarg_overrides_map_including_none(make_provider, fake_client):
+    for explicit, expected in (("high", "high"), (None, None)):
+        provider = make_provider("p1", max_retries=0)
+        gate = LLMGate(
+            providers=[provider],
+            models=["p1:m1"],
+            reasoning_effort_by_model={"m1": "low"},
+        )
+        client = fake_client("OK")
+        gate._clients["p1"] = client
+
+        result = await gate.complete(MESSAGES, 0.0, reasoning_effort=explicit)
+
+        assert result.ok is True
+        kwargs = client.chat.completions.create.call_args.kwargs
+        if expected is None:
+            assert "reasoning_effort" not in kwargs
+        else:
+            assert kwargs["reasoning_effort"] == expected
+
+
+async def test_every_retry_attempt_carries_reasoning_effort(
+    make_provider, fake_client, conn_error, response_ns
+):
+    provider = make_provider("p1", max_retries=2, initial_retry_delay=0.02)
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:m1"],
+        reasoning_effort_by_model={"m1": "low"},
+    )
+    client = fake_client("OK")
+    client.chat.completions.create.side_effect = [
+        conn_error(),
+        conn_error(),
+        response_ns("ok"),
+    ]
+    gate._clients["p1"] = client
+
+    result = await gate.complete(MESSAGES, 0.0)
+
+    assert result.ok is True
+    calls = client.chat.completions.create.call_args_list
+    assert len(calls) == 3
+    for call in calls:
+        assert call.kwargs["reasoning_effort"] == "low"
+
+
+async def test_400_on_mapped_route_falls_through_to_next_route(
+    make_provider, fake_client, openai_error, response_ns
+):
+    provider = make_provider("p1", max_retries=2)
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:mapped", "p1:plain"],
+        reasoning_effort_by_model={"mapped": "low"},
+    )
+    client = fake_client("OK")
+    client.chat.completions.create.side_effect = [
+        openai_error(400, "unsupported"),
+        response_ns("ok"),
+    ]
+    gate._clients["p1"] = client
+
+    result = await gate.complete(MESSAGES, 0.0)
+
+    assert result.ok is True
+    assert result.model == "plain"
+    calls = client.chat.completions.create.call_args_list
+    assert len(calls) == 2  # the 400 is permanent: one attempt on the primary
+    assert calls[0].kwargs["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in calls[1].kwargs
+
+
+async def test_same_model_id_under_two_providers_both_get_field(
+    make_provider, fake_client, openai_error, response_ns
+):
+    gate = LLMGate(
+        providers=[make_provider("p1"), make_provider("p2")],
+        models=["p1:shared", "p2:shared"],
+        reasoning_effort_by_model={"shared": "low"},
+    )
+    c1 = fake_client("OK")
+    c1.chat.completions.create.side_effect = openai_error(401, "bad key")
+    c2 = fake_client("OK")
+    c2.chat.completions.create.side_effect = [response_ns("ok")]
+    gate._clients["p1"] = c1
+    gate._clients["p2"] = c2
+
+    result = await gate.complete(MESSAGES, 0.0)
+
+    assert result.ok is True
+    assert result.provider == "p2"
+    assert c1.chat.completions.create.call_args.kwargs["reasoning_effort"] == "low"
+    assert c2.chat.completions.create.call_args.kwargs["reasoning_effort"] == "low"
+
+
+async def test_pinned_model_override_still_gets_map_entry(make_provider, fake_client):
+    provider = make_provider("p1", max_retries=0)
+    gate = LLMGate(
+        providers=[provider],
+        models=["p1:first", "p1:second", "p1:third"],
+        reasoning_effort_by_model={"third": "low"},
+    )
+    client = fake_client("OK")
+    gate._clients["p1"] = client
+
+    result = await gate.complete(MESSAGES, 0.0, model="third")
+
+    assert result.ok is True
+    assert result.model == "third"
+    kwargs = client.chat.completions.create.call_args.kwargs
+    assert kwargs["reasoning_effort"] == "low"

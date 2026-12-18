@@ -28,7 +28,7 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
   (timeout=5, assert the wait/join succeeded); the single negative wait allowed
   is 0.2 s (close-drain ordering proof); no `threading.active_count()`
   assertions, no unbounded sleeps.
-- 15 tests (one `async def` — asyncio auto mode). No parametrize — multi-case
+- 16 tests (one `async def` — asyncio auto mode). No parametrize — multi-case
   checks loop inside one test.
 
 ## Preconditions
@@ -57,11 +57,23 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
 
 #### test_constructor_value_error_propagates_and_worker_cleaned
 - **Given** inner-ctor failures looped over: duplicate provider names; a bogus
-  `http_module`
+  `http_module`; an invalid map entry (`reasoning_effort_by_model={"m1": ""}`)
 - **When** `SyncLLMGate(...)` is constructed
 - **Then** `ValueError` is raised on the CALLING thread (ctor error
   propagation), and a bounded poll (≤2 s) observes NO thread named
   "llm-gate-sync" left in `threading.enumerate()` (worker cleaned up).
+
+#### test_constructor_forwards_reasoning_effort_map
+- **Given** a facade built with `reasoning_effort_by_model={"m1": "low"}` over
+  `models=["p1:m1", "p1:m2"]`, and a second facade built without the kwarg
+- **When** both constructors return, then `sg.complete(MESSAGES, 0.0,
+  model="m1")` and `sg.complete(MESSAGES, 0.0, model="m2")` are called
+- **Then** the first inner gate stores `{"m1": "low"}` as
+  `sg._gate.reasoning_effort_by_model` and the second stores `{}` (the façade
+  exposes no attribute of its own; the inner gate owns the map); sync/async
+  parity holds — the `m1` create call carries
+  `reasoning_effort == "low"` and the `m2` create call has NO
+  `reasoning_effort` key at all.
 
 #### test_complete_returns_callresult_and_forwards_arguments
 - **Given** a facade over one faked provider, looped over agent_type omitted
@@ -226,3 +238,4 @@ and the `reset_cooldowns()` / `validate()` passthroughs.
 | test_validate_passthrough_matches_inner_gate | new |
 | test_worker_death_later_complete_returns_gate_closed | new |
 | test_crash_straggler_returns_worker_thread_lost | new |
+| test_constructor_forwards_reasoning_effort_map | new (0.5.0 per-model reasoning effort) |

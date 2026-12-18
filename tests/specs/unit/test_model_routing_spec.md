@@ -8,14 +8,15 @@ no affinity, per-model quota/dead-catalog/terminal cooldowns keep their 0.3.0
 semantics, and a provider that is unreachable (connection error or 5xx) is
 short-circuited for the rest of the call and for `provider_cooldown_s`.
 Also pins the quota-retry-delay parser, limiter scope across the retry ladder,
-and ping()'s read-only walk over the same ladder.
+ping()'s read-only walk over the same ladder, and the per-route application of
+the optional per-model `reasoning_effort` map.
 
 ## Scope
 
 - Module under test: `llm_gate.gate` (`LLMGate`), configured with explicit
   `models=[...]` ladders.
 - No network; clients are faked through `gate._clients[...]`.
-- 46 tests. No parametrize — multi-case checks loop inside one test.
+- 54 tests. No parametrize — multi-case checks loop inside one test.
 
 ## Given-When-Then
 
@@ -213,7 +214,61 @@ and ping()'s read-only walk over the same ladder.
 - Neither provider's limiter is acquired.
 
 #### test_ping_uses_minimal_params
-- `max_tokens=3`, `temperature=0.0`, `timeout=max(60, provider.timeout/2)`.
+- `max_tokens=3`, `temperature=0.0`, `timeout=max(60, provider.timeout/2)`; the
+  gate is built with a map covering the pinged model and the create kwargs
+  contain NO `reasoning_effort` key at all.
+
+### Per-model reasoning effort (B35)
+
+#### test_mapped_model_receives_reasoning_effort
+- **Given** a gate built with `reasoning_effort_by_model={"m1": "low"}` and one
+  route `p1:m1`
+- **When** `complete()` runs
+- **Then** the create kwargs carry `reasoning_effort == "low"`.
+
+#### test_unmapped_model_in_same_walk_gets_no_field
+- **Given** routes `p1:a`, `p1:b` and a map covering only `a`; `a` fails with
+  401
+- **When** `complete()` falls through to `b`
+- **Then** call 1 carries `reasoning_effort`, call 2 has NO `reasoning_effort`
+  key at all.
+
+#### test_no_map_leaves_create_params_unchanged
+- **Given** a gate built without the map
+- **When** `complete()` runs
+- **Then** the create kwargs keys are exactly
+  `{"model", "messages", "temperature", "timeout"}`.
+
+#### test_explicit_kwarg_overrides_map_including_none
+- Loops two cases on a mapped route:
+  - `reasoning_effort="high"` → the key is present with `"high"`, never `"low"`;
+  - `reasoning_effort=None` → the key is ABSENT from the create kwargs
+    (explicit `None` omits the field).
+
+#### test_every_retry_attempt_carries_reasoning_effort
+- **Given** a mapped route, `max_retries=2`, `initial_retry_delay=0.02` and
+  side effect `[conn_error(), conn_error(), response_ns("ok")]`
+- **When** `complete()` runs
+- **Then** all three `call_args_list` entries carry `reasoning_effort == "low"`.
+
+#### test_400_on_mapped_route_falls_through_to_next_route
+- **Given** routes `p1:mapped`, `p1:plain`, map `{"mapped": "low"}` and side
+  effect `[openai_error(400, "unsupported"), response_ns("ok")]`
+- **When** `complete()` runs
+- **Then** the primary is attempted ONCE (permanent failure, no retry), the
+  result comes from `plain`, call 1 carries `"low"`, and call 2 has NO
+  `reasoning_effort` key (per-route selectivity survives the fall-through).
+
+#### test_same_model_id_under_two_providers_both_get_field
+- **Given** routes `p1:shared`, `p2:shared`, map `{"shared": "low"}`, p1 fails
+  with 401
+- **When** `complete()` runs
+- **Then** both providers' create kwargs carry `"low"`.
+
+#### test_pinned_model_override_still_gets_map_entry
+- **Given** a map `{"third": "low"}` and `complete(model="third")`
+- **When** the pinned route runs
+- **Then** its create kwargs carry the field.
 
 ## Invariants
 

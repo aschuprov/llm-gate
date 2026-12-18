@@ -10,13 +10,16 @@ the package.
 ## Scope
 
 - Module under test: `llm_gate.types` (plus the `llm_gate` package `__all__`).
-- Pure dataclass tests — no network, no mocks, no async, no filesystem.
+- Public surface and dependency-floor pins: the exact export set/version and
+  the `openai` SDK capability the gate relies on.
+- Pure dataclass/SDK-introspection tests — no network, no mocks, no async,
+  no filesystem.
 - Config parsing behavior is covered by `test_config_spec.md`, not here.
 
 ## Preconditions
 
 - Package `llm-gate` installed in the active environment (editable).
-- 9 tests, all sync. No parametrize — multi-case checks loop inside one test.
+- 10 tests, all sync. No parametrize — multi-case checks loop inside one test.
 
 ## Given-When-Then
 
@@ -88,7 +91,19 @@ the package.
   `TransportConfig`, `load_config`, `models_from_list`, `providers_from_dicts`,
   `transports_from_dicts`; each name resolves via `getattr` to the very
   class/function imported from its submodule; `"load_providers"` is NOT in
-  `llm_gate.__all__`; and `llm_gate.__version__` equals "0.4.0".
+  `llm_gate.__all__`; and `llm_gate.__version__` equals "0.5.0".
+
+### test_openai_sdk_supports_reasoning_effort
+
+- **Given** the `openai` the dev environment resolves (the declared floor is
+  `openai>=1.58.0`; this is a capability check on the resolved SDK, not a
+  floor parser)
+- **When** `inspect.signature(AsyncCompletions.create).parameters` is read
+  (`AsyncCompletions` imported from `openai.resources.chat.completions`)
+- **Then** `"reasoning_effort"` is among the parameters — the async client is
+  the code path the gate actually calls, and the parameter is native (no
+  `extra_body`); no client is constructed, so the autouse no-network guard is
+  untouched.
 
 ## Invariants
 
@@ -112,3 +127,7 @@ test_public_exports rewritten in T3: the v0.1.0 subset check (names appended
 per phase) is superseded by exact-set equality over the 16 exported names —
 a REMOVAL (`load_providers`) must fail the suite, which a subset check
 cannot catch.
+test_openai_sdk_supports_reasoning_effort is new in 0.5.0: it pins that the
+resolved `openai` exposes the native `reasoning_effort` kwarg the gate passes
+(the declared floor `openai>=1.58.0` is enforced by packaging, not by this
+test).

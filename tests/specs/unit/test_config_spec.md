@@ -5,11 +5,13 @@
 Pin `llm_gate.config`: the connection-only `ProviderConfig` dataclass
 (attributes, env-based API key lookup, cooldown defaults),
 `providers_from_dicts()` strict parsing, the frozen `ModelRoute` value type,
-and `models_from_list()` ordered priority parsing.
+`models_from_list()` ordered priority parsing, and the
+`reasoning_effort_by_model_from_any()` per-model effort-map validator.
 
 ## Scope
 
 - Module under test: `llm_gate.config`.
+- 21 tests (18 pre-0.5.0 + 3 reasoning-effort map checks).
 - Pure sync tests — env access via `monkeypatch` only, no network, no filesystem.
 - No parametrize — the missing-required-key, bad-shape, and removed-key checks
   loop their cases inside one test body.
@@ -154,6 +156,36 @@ and `models_from_list()` ordered priority parsing.
 - **And** (same test) `["p1:m1", "p2:m1"]` parses — same model under different
   providers is allowed.
 
+#### test_reasoning_effort_map_passes_through_copy
+
+- **Given** a mapping of plain model ids to provider-specific effort strings,
+  including a value with surrounding whitespace (`{"m1": "low", "m2": " high "}`)
+- **When** `reasoning_effort_by_model_from_any(raw)` is called
+- **Then** it returns a NEW `dict[str, str]` equal to the input with keys and
+  values stored verbatim (no stripping, no case folding)
+- **And** mutating the result does not touch the caller's mapping; an empty
+  mapping returns an empty dict (not `None`).
+
+#### test_reasoning_effort_map_none_returns_none
+
+- **Given** `raw=None`
+- **When** the helper is called
+- **Then** it returns `None` (an absent YAML key stays absent; the gate
+  normalises `None` to `{}` itself).
+
+#### test_reasoning_effort_map_rejects_invalid_shape
+
+- **Given** invalid raw values looped inside the test: a non-dict (`[]`, `1`,
+  `"low"`), a non-str key (`{1: "low"}`), a non-str value (`{"m1": 1}`,
+  `{"m1": None}`), a blank key (`{"": "low"}`, `{"  ": "low"}`), and a blank
+  value (`{"m1": ""}`, `{"m1": "  "}`)
+- **When** each is passed to the helper
+- **Then** each raises `ValueError` whose message names
+  `reasoning_effort_by_model`
+- **And** (same test) a two-entry mapping with a bad SECOND entry
+  (`{"good": "low", 2: "late-bad"}`) reports that entry — insertion order
+  decides, the first bad entry wins deterministically.
+
 ## Invariants
 
 - Allowed key set == the `ProviderConfig` dataclass field names (derived from
@@ -168,6 +200,10 @@ and `models_from_list()` ordered priority parsing.
   duplicates.
 - Provider-existence validation is NOT done here — it belongs to
   `LLMGate.__init__`.
+- `reasoning_effort_by_model_from_any` validates shape AND entries in one
+  place so both `LLMGate.__init__` and `load_config` reuse it; `None` passes
+  through, every dict (including `{}`) becomes a fresh copy, and key/value
+  strings are stored verbatim.
 
 ## Edge cases
 
@@ -179,3 +215,6 @@ and `models_from_list()` ordered priority parsing.
 - `models_from_list` accepts `ModelRoute` objects as well as strings.
 - Empty model-id sides (`"p:"`, `":m"`, `":"`) are rejected.
 - YAML mapping entries get the quote-the-string hint.
+- Reasoning-effort validation walks entries in insertion order: the first bad
+  key or value raises deterministically; whitespace-only keys/values count as
+  blank.

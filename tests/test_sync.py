@@ -107,6 +107,7 @@ def test_constructor_value_error_propagates_and_worker_cleaned(
     cases: list[tuple[list[ProviderConfig], dict[str, Any]]] = [
         ([make_provider("dup"), make_provider("dup")], {}),
         ([make_provider("p1")], {"http_module": "bogus"}),
+        ([make_provider("p1")], {"reasoning_effort_by_model": {"m1": ""}}),
     ]
     for providers, kwargs in cases:
         with pytest.raises(ValueError):
@@ -118,6 +119,29 @@ def test_constructor_value_error_propagates_and_worker_cleaned(
     ):
         time.sleep(0.02)
     assert not any(t.name == "llm-gate-sync" for t in threading.enumerate())
+
+
+def test_constructor_forwards_reasoning_effort_map(
+    make_sync: Callable[..., SyncLLMGate],
+    make_provider: Callable[..., ProviderConfig],
+) -> None:
+    sg = make_sync(
+        [make_provider("p1")],
+        models=["p1:m1", "p1:m2"],
+        reasoning_effort_by_model={"m1": "low"},
+    )
+    plain = make_sync([make_provider("p2")], models=["p2:m2"])
+
+    assert sg._gate.reasoning_effort_by_model == {"m1": "low"}
+    assert plain._gate.reasoning_effort_by_model == {}
+
+    # sync/async parity: the same per-route application the async gate does
+    assert sg.complete(MESSAGES, 0.0, model="m1").ok is True
+    create = sg._gate._clients["p1"].chat.completions.create
+    assert create.await_args.kwargs["reasoning_effort"] == "low"
+
+    assert sg.complete(MESSAGES, 0.0, model="m2").ok is True
+    assert "reasoning_effort" not in create.await_args.kwargs
 
 
 def test_complete_returns_callresult_and_forwards_arguments(

@@ -46,6 +46,7 @@ def _thread_main(
     stats_hook: StatsHook | None,
     metrics_hook: MetricsHook | None,
     http_module: Literal["httpx", "httpx2"],
+    reasoning_effort_by_model: dict[str, str] | None,
 ) -> None:
     """Worker body: own the loop, construct the gate ON that loop, serve forever.
 
@@ -65,6 +66,7 @@ def _thread_main(
                 stats_hook=stats_hook,
                 metrics_hook=metrics_hook,
                 http_module=http_module,
+                reasoning_effort_by_model=reasoning_effort_by_model,
             )
         except BaseException as e:
             state.ctor_error = e
@@ -106,6 +108,7 @@ class SyncLLMGate:
         stats_hook: StatsHook | None = None,
         metrics_hook: MetricsHook | None = None,
         http_module: Literal["httpx", "httpx2"] = "httpx",
+        reasoning_effort_by_model: dict[str, str] | None = None,
         thread_name: str = "llm-gate-sync",
     ) -> None:
         """Start the worker thread and block until the inner gate is ready.
@@ -115,9 +118,10 @@ class SyncLLMGate:
                 (duplicate/blank provider names, a provider name containing
                 ':', negative cooldown fields, unknown or uninstalled
                 http_module, bad transport references, malformed/duplicate
-                model routes, a route referencing an unknown provider, ...) —
-                re-raised here on the calling thread after the worker thread
-                is joined and cleaned up.
+                model routes, a route referencing an unknown provider, invalid
+                reasoning_effort_by_model entries, ...) — re-raised here on the
+                calling thread after the worker thread is joined and cleaned
+                up.
             RuntimeError: The worker thread died before signaling ready.
         """
         self._closed = False
@@ -139,6 +143,7 @@ class SyncLLMGate:
                 stats_hook,
                 metrics_hook,
                 http_module,
+                reasoning_effort_by_model,
             ),
         )
         thread.start()
@@ -168,7 +173,8 @@ class SyncLLMGate:
 
         Blocks the calling thread until the inner gate resolves the call
         (bounded by the provider timeout ladder — same semantics as the
-        async path). Raises only for the two programming errors: a closed
+        async path, including the per-model ``reasoning_effort`` precedence).
+        Raises only for the two programming errors: a closed
         gate, or a call from inside a running event loop. If the worker
         thread dies abnormally without close(), an in-flight call blocks
         until close() completes it with WorkerThreadLost.

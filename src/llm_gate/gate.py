@@ -26,7 +26,12 @@ from typing import Any, Literal, cast
 import httpx  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from openai import AsyncOpenAI
 
-from llm_gate.config import ModelRoute, ProviderConfig, models_from_list
+from llm_gate.config import (
+    ModelRoute,
+    ProviderConfig,
+    models_from_list,
+    reasoning_effort_by_model_from_any,
+)
 from llm_gate.hooks import (
     MetricsHook,
     StatsHook,
@@ -151,6 +156,7 @@ class LLMGate:
         stats_hook: StatsHook | None = None,
         metrics_hook: MetricsHook | None = None,
         http_module: Literal["httpx", "httpx2"] = "httpx",
+        reasoning_effort_by_model: dict[str, str] | None = None,
     ) -> None:
         """Initialize the gate with connection providers and model routes.
 
@@ -161,6 +167,12 @@ class LLMGate:
                 ModelRoute objects); the first entry has the highest priority.
                 ``None`` means no routes; ``complete()`` then returns
                 AllModelsExhausted.
+            reasoning_effort_by_model: Optional per-model reasoning-effort map
+                (plain model id -> provider-specific effort string). Applied at
+                request build only when the route's model id is mapped and the
+                caller passes no explicit ``reasoning_effort`` kwarg; unmapped
+                models never receive the field. Stored as ``{}`` when omitted
+                or ``None``.
 
         Raises:
             ValueError: On an unknown or uninstalled http_module, duplicate
@@ -168,8 +180,9 @@ class LLMGate:
                 ``":"``, negative rate_limit_interval, max_concurrent < 1,
                 negative cooldown fields, blank transport name, duplicate
                 transport names, a provider referencing an unknown transport,
-                a malformed/duplicate model route, or a model route
-                referencing an unknown provider.
+                a malformed/duplicate model route, a model route referencing an
+                unknown provider, or a malformed/blank
+                reasoning_effort_by_model entry.
         """
         if http_module not in _HTTP_MODULE_NAMES:
             choices = ", ".join(repr(n) for n in _HTTP_MODULE_NAMES)
@@ -249,11 +262,25 @@ class LLMGate:
                     f"Model route '{route}' references unknown provider "
                     f"'{route.provider}'; available: {sorted(known_providers)}"
                 )
+
+        # Per-model reasoning effort: validated map, always a fresh dict.
+        self.reasoning_effort_by_model: dict[str, str] = (
+            reasoning_effort_by_model_from_any(reasoning_effort_by_model) or {}
+        )
+
         if providers and not self.models:
             logger.warning(
                 "LLMGate has %d provider(s) but no model routes; complete() "
                 "will return AllModelsExhausted until 'models' is configured",
                 len(providers),
+            )
+        unused_effort_keys = sorted(
+            set(self.reasoning_effort_by_model) - {route.model for route in self.models}
+        )
+        if unused_effort_keys:
+            logger.warning(
+                "reasoning_effort_by_model entries match no configured model: %s",
+                unused_effort_keys,
             )
 
         # Per-provider lazy clients and limiters (rate limiter OR semaphore).
@@ -612,7 +639,9 @@ class LLMGate:
         provider that returns a connection error or 5xx is skipped for the rest
         of this call and for ``provider_cooldown_s`` seconds. An explicit
         ``model`` filters the configured routes by model id (an unlisted model
-        is not callable). Never raises.
+        is not callable). A ``reasoning_effort`` kwarg wins over the configured
+        per-model map; passing ``reasoning_effort=None`` omits the field
+        entirely for that call. Never raises.
         """
         if not self.providers:
             return CallResult(
@@ -679,6 +708,11 @@ class LLMGate:
                 "timeout": provider.timeout,
                 **kwargs,
             }
+            if "reasoning_effort" in kwargs:
+                if kwargs["reasoning_effort"] is None:
+                    del params["reasoning_effort"]  # explicit None = omit the field
+            elif route.model in self.reasoning_effort_by_model:
+                params["reasoning_effort"] = self.reasoning_effort_by_model[route.model]
 
             attempt_start = time.time()
             async with self._limiters[provider_name]:

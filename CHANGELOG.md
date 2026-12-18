@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0 — 2026-12-18
+
+Per-model reasoning effort (additive).
+
+- **Optional map on both gates.** `LLMGate` / `SyncLLMGate` accept
+  `reasoning_effort_by_model: dict[str, str] | None = None`; omitting it (or
+  passing `None`) leaves request bodies unchanged from 0.4.0. Keys are plain
+  model ids — no `provider:model` parsing — so the same id under two providers
+  shares one entry. Invalid maps raise `ValueError` at construction; ids that
+  match no configured route log one warning.
+- **Per-route application.** The map is applied at request build only to
+  mapped routes. An explicit `reasoning_effort=` kwarg wins over the map, and
+  `reasoning_effort=None` removes the key so the body never carries
+  `reasoning_effort: null` (per-call opt-out). Unmapped models never receive
+  the field, and every retry attempt of a mapped route carries it.
+- **Fall-through on 400.** A rejected effort value is a permanent per-model
+  failure, so the ladder moves on to the next route (no strip-and-retry).
+- **YAML.** `llm.reasoning_effort_by_model` parses through the same
+  validator; an absent map is `None`, and a bad shape/entry fails at
+  `load_config`.
+- **`ping()` unaffected** — it keeps its minimal body (`max_tokens=3`).
+- `config.example.yaml` and the README document the feature; the map stays
+  commented out in the shipped template.
+- Requires `openai>=1.58.0` — `reasoning_effort` is a native parameter on the
+  async client (no `extra_body`).
+- Pin `llm-gate==0.5.0`.
+
 ## 0.4.0 — 2026-12-13
 
 Global model priority ladder and provider-down short-circuit (breaking).

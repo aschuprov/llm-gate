@@ -95,6 +95,40 @@ the call and for `provider_cooldown_s` seconds (default 300; `0` re-probes on
 the next call). `APITimeoutError` is different: it stays a per-model terminal
 failure, since timeouts can be model-specific load.
 
+## Per-model reasoning effort
+
+Some models accept a `reasoning_effort` parameter that caps how much internal
+reasoning they spend per request. Pass an optional map from plain model id to
+a provider-specific effort string:
+
+```python
+gate = LLMGate(
+    cfg.providers,
+    cfg.transports,
+    models=cfg.models,
+    reasoning_effort_by_model={"gpt-4o-mini": "low"},
+)
+```
+
+The same map is available from YAML as `llm.reasoning_effort_by_model`:
+
+```yaml
+llm:
+  reasoning_effort_by_model:
+    gpt-4o-mini: low
+```
+
+Keys are plain model ids — no `provider:` prefix is parsed, so the same id
+under two providers shares one entry. Values are passed through verbatim (no
+enum check). The map applies only to mapped routes; unmapped models never
+receive the field, and every retry attempt of a mapped route carries it. An
+explicit per-call `reasoning_effort=` wins over the map, and
+`reasoning_effort=None` omits the field entirely (a per-call opt-out — the
+body never carries `null`). A 400 is a permanent per-model failure, so the
+ladder falls through to the next route. `ping()` never sends the field. The
+feature is additive: omitting the map leaves request bodies unchanged from
+0.4.0.
+
 ## Corporate gateway: a 3-key provider
 
 Any OpenAI-compatible endpoint (corporate gateway, vLLM, Ollama, LiteLLM

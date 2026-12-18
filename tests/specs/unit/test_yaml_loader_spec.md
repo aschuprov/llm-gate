@@ -17,7 +17,7 @@ the loader).
   validation for the unknown-reference boundary test).
 - Pure sync tests — real config files written to pytest's `tmp_path`; env
   access only via `monkeypatch`; no network.
-- 11 tests; `load_providers` retired in 0.2.0. No parametrize — the
+- 12 tests; `load_providers` retired in 0.2.0. No parametrize — the
   missing-required-key test loops the 3 required keys inside a single test
   body.
 - The happy-path test doubles as the finbot shape-compatibility sanity check:
@@ -100,7 +100,8 @@ the loader).
   `rate_limit_interval=0.0`, `max_concurrent=None`, `transport=None`,
   `provider_cooldown_s=300.0`, `extra_headers={}`) — the loader applies NO
   application-style default fill (which would be 300/6/10.0/10.0) — AND
-  `cfg.transports == []` AND `cfg.models == []`.
+  `cfg.transports == []` AND `cfg.models == []` AND
+  `cfg.reasoning_effort_by_model is None` (the new field defaults to `None`).
 - **And** (same test) an explicit empty `transports: []` section also yields
   `[]`.
 
@@ -129,12 +130,15 @@ the loader).
 - **Given** the shipped `config.example.yaml`
 - **When** `load_config()` parses it and `LLMGate` is constructed with its
   routes
-- **Then** providers are `primary`/`backup`, the models ladder is exactly
+- **Then** `cfg.reasoning_effort_by_model is None` (the documented block stays
+  COMMENTED — the shipped template is behavior-neutral),
+  providers are `primary`/`backup`, the models ladder is exactly
   `primary:gpt-4o-mini`, `backup:llama-3.1-8b-instruct`, `primary:gpt-4o`,
   and `gate.models == cfg.models` (every route references a real provider).
 - **And** the raw template text contains the 0.4.0 guidance paragraphs:
   "LIST ORDER IS PRIORITY", "QUOTE every entry", and
-  "provider_cooldown_s" — the template cannot silently drift from the
+  "provider_cooldown_s", plus the 0.5.0 hint
+  "reasoning_effort_by_model" — the template cannot silently drift from the
   features it documents.
 
 ### test_load_config_parses_models_section
@@ -146,6 +150,21 @@ the loader).
   ModelRoute("gateway", "vendor:second")]` — order preserved, only the first
   colon splits provider from model.
 
+### test_load_config_parses_reasoning_effort_map
+
+- **Given** an `llm:` document with routes `"gateway:m1"` / `"gateway:m2"` and
+  a `reasoning_effort_by_model: {"m1": "low", "m2": "high"}` mapping
+- **When** `load_config(path)` is called
+- **Then** `cfg.reasoning_effort_by_model == {"m1": "low", "m2": "high"}` and
+  `LLMGate(cfg.providers, cfg.transports, models=cfg.models,
+  reasoning_effort_by_model=cfg.reasoning_effort_by_model)` stores that map
+  (the loader parses it; the gate does NOT read `GateConfig` itself).
+- **And** (same test) an invalid document — a non-mapping `[low]` and a
+  mapping with a blank entry `{"m1": ""}` — makes `load_config` raise
+  `ValueError` naming `reasoning_effort_by_model` (validation is delegated to
+  `reasoning_effort_by_model_from_any`, so bad YAML fails at load, not only
+  at gate init).
+
 ### test_load_config_flags_unquoted_model_mapping
 
 - **Given** an unquoted `- gateway: gpt` entry (YAML parses it as a mapping)
@@ -155,8 +174,8 @@ the loader).
 ## Invariants
 
 - Recognized `llm` children == `enabled` / `providers` / `transports` /
-  `models`; every other child key is ignored (forward compatibility), as are
-  sibling top-level keys of `llm:`.
+  `models` / `reasoning_effort_by_model`; every other child key is ignored
+  (forward compatibility), as are sibling top-level keys of `llm:`.
 - Strictness boundary: strict INSIDE both entry types (provider dicts and
   transport dicts, via the strict `*_from_dicts` loaders); NO cross-entry
   validation in the loader — an unknown transport reference surfaces at
@@ -176,10 +195,14 @@ the loader).
 - No default provider injection and no optional-key default fill — the
   `ProviderConfig` / `TransportConfig` dataclass defaults are the single
   source of defaults.
-- `GateConfig.transports` and `GateConfig.models` (last field) both use
-  `default_factory` — no shared mutable default; a missing or empty
-  `transports:` / `models:` section yields `[]` (direct-only configs keep
-  working).
+- `GateConfig.transports` and `GateConfig.models` both use `default_factory`
+  — no shared mutable default; a missing or empty `transports:` / `models:`
+  section yields `[]` (direct-only configs keep working).
+  `GateConfig.reasoning_effort_by_model` is now the LAST field (default
+  `None`), so the positional `GateConfig([], [], [])` pin stays valid.
+- `reasoning_effort_by_model` is parsed through
+  `reasoning_effort_by_model_from_any`; absent -> `None`, and a non-mapping
+  or a blank entry fails at load with a ValueError naming the parameter.
 - Value-type coercion/validation is out of scope: YAML scalars pass through
   to the dataclasses untouched.
 
@@ -214,8 +237,10 @@ the loader).
 | test_load_config_unknown_transport_reference_surfaces_at_gate_init | new (loader/gate validation-boundary pin) |
 | test_load_config_parses_models_section, test_load_config_flags_unquoted_model_mapping | new (0.4.0 `llm.models`) |
 | test_example_config_template_matches_current_schema | new (0.4.0 template drift guard) |
+| test_load_config_parses_reasoning_effort_map | new (0.5.0 `llm.reasoning_effort_by_model`) |
 
-6 carried-and-renamed from the load_providers tests + 5 new.
+6 carried-and-renamed from the load_providers tests + 5 new (0.4.0) + 1 new
+(0.5.0).
 
 Plan-sketch deviation (§1.9): the source application loader reads the file
 with `encoding="utf-8"` and guards `safe_load(...) or {}`; the plan §1.9

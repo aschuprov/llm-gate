@@ -188,6 +188,47 @@ def test_load_config_parses_models_section(tmp_path: Path) -> None:
     ]
 
 
+def test_load_config_parses_reasoning_effort_map(tmp_path: Path) -> None:
+    """llm.reasoning_effort_by_model parses; invalid shapes fail at load."""
+    body = (
+        entry_config(list(REQUIRED_FIELDS))
+        + "  models:\n"
+        + '    - "gateway:m1"\n'
+        + '    - "gateway:m2"\n'
+        + "  reasoning_effort_by_model:\n"
+        + "    m1: low\n"
+        + "    m2: high\n"
+    )
+    config = write_config(tmp_path, body)
+
+    cfg = load_config(config)
+
+    expected = {"m1": "low", "m2": "high"}
+    assert cfg.reasoning_effort_by_model == expected
+    # The loader parses the map; the gate only stores what the caller forwards.
+    gate = LLMGate(
+        cfg.providers,
+        cfg.transports,
+        models=cfg.models,
+        reasoning_effort_by_model=cfg.reasoning_effort_by_model,
+    )
+    assert gate.reasoning_effort_by_model == expected
+
+    # Bad YAML fails at load, not only at gate init: a non-mapping and a
+    # mapping with a blank entry both name the parameter in the message.
+    invalid_sections = (
+        "  reasoning_effort_by_model: [low]\n",
+        '  reasoning_effort_by_model:\n    m1: ""\n',
+    )
+    for invalid_section in invalid_sections:
+        invalid = write_config(tmp_path, entry_config(list(REQUIRED_FIELDS)) + invalid_section)
+
+        with pytest.raises(ValueError) as excinfo:
+            load_config(invalid)
+
+        assert "reasoning_effort_by_model" in str(excinfo.value)
+
+
 def test_load_config_flags_unquoted_model_mapping(tmp_path: Path) -> None:
     """An unquoted '- gateway: gpt' becomes a mapping; the loader must explain."""
     config = write_config(
@@ -236,6 +277,7 @@ def test_load_config_optional_defaults(tmp_path: Path) -> None:
 
     assert cfg.transports == []
     assert cfg.models == []
+    assert cfg.reasoning_effort_by_model is None
     (provider,) = cfg.providers
     assert provider.timeout == 60.0
     assert provider.max_retries == 2
@@ -309,6 +351,9 @@ def test_example_config_template_matches_current_schema() -> None:
 
     cfg = load_config(template)
 
+    # The documented block stays COMMENTED OUT: the shipped template must
+    # remain behavior-neutral (an active map could change request bodies).
+    assert cfg.reasoning_effort_by_model is None
     assert [p.name for p in cfg.providers] == ["primary", "backup"]
     assert cfg.models == [
         ModelRoute(provider="primary", model="gpt-4o-mini"),
@@ -319,5 +364,10 @@ def test_example_config_template_matches_current_schema() -> None:
     assert gate.models == cfg.models  # every route references a real provider
 
     text = template.read_text(encoding="utf-8")
-    for hint in ("LIST ORDER IS PRIORITY", "QUOTE every entry", "provider_cooldown_s"):
+    for hint in (
+        "LIST ORDER IS PRIORITY",
+        "QUOTE every entry",
+        "provider_cooldown_s",
+        "reasoning_effort_by_model",
+    ):
         assert hint in text, f"config.example.yaml must document {hint!r}"
