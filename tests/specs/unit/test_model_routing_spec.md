@@ -83,7 +83,9 @@ the optional per-model `reasoning_effort` map.
   cooldown is terminal-sized (≤ now + 2000 s), never the announced window.
 
 #### test_zero_cooldown_retried_on_next_complete
-- **Given** `terminal_cooldown_s=0` / `unavailable_cooldown_s=0` (loop)
+- **Given** `terminal_cooldown_s=0` / `unavailable_cooldown_s=0` (loop) and a
+  strictly increasing fake wall clock (the gate's `time.time` is patched, so a
+  WSL2 realtime step cannot masquerade as an active zero-length window)
 - **When** two `complete()` calls with `[failure, success]` each
 - **Then** both calls walk `primary` first (zero window does not skip it) and
   win on `second`.

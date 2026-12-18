@@ -12,11 +12,12 @@ explicit ``None`` opt-out / ping exclusion).
 """
 
 import asyncio
+import itertools
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from llm_gate.config import ProviderConfig
 from llm_gate.gate import LLMGate
@@ -297,28 +298,36 @@ async def test_honour_announced_quota_false_runs_normal_ladder(
 async def test_zero_cooldown_retried_on_next_complete(
     make_provider, fake_client, openai_error, timeout_error
 ):
+    # Deterministic wall clock: WSL2 realtime can step BACKWARD under load,
+    # which would make the zero-length cooldown window look still active and
+    # turn this assertion into an environment flake. Gate cooldowns use
+    # time.time() on purpose (absolute windows), so the test feeds a strictly
+    # increasing fake clock instead of touching production behavior.
+    clock = Mock()
+    clock.time.side_effect = itertools.count(start=1_000_000.0, step=1.0)
     cases = [
         ("terminal", dict(terminal_cooldown_s=0.0), lambda: timeout_error()),
         ("unavailable", dict(unavailable_cooldown_s=0.0), lambda: openai_error(404, "gone")),
     ]
-    for _label, provider_kwargs, failure in cases:
-        gate, client = _google_gate(
-            make_provider, fake_client, models=("primary", "second"), **provider_kwargs
-        )
-        good = client.chat.completions.create.return_value
-        client.chat.completions.create.side_effect = [
-            failure(), good, failure(), good,
-        ]
+    with patch("llm_gate.gate.time", clock):
+        for _label, provider_kwargs, failure in cases:
+            gate, client = _google_gate(
+                make_provider, fake_client, models=("primary", "second"), **provider_kwargs
+            )
+            good = client.chat.completions.create.return_value
+            client.chat.completions.create.side_effect = [
+                failure(), good, failure(), good,
+            ]
 
-        first = await gate.complete(messages=MESSAGES, temperature=0.0)
-        assert first.ok is True
-        assert _models_called(client) == ["primary", "second"]  # walk moved on
+            first = await gate.complete(messages=MESSAGES, temperature=0.0)
+            assert first.ok is True
+            assert _models_called(client) == ["primary", "second"]  # walk moved on
 
-        # second call re-probes PRIMARY first: the zero cooldown did not skip it
-        second = await gate.complete(messages=MESSAGES, temperature=0.0)
-        assert second.ok is True
-        assert second.model == "second"
-        assert _models_called(client) == ["primary", "second", "primary", "second"]
+            # second call re-probes PRIMARY first: the zero cooldown did not skip it
+            second = await gate.complete(messages=MESSAGES, temperature=0.0)
+            assert second.ok is True
+            assert second.model == "second"
+            assert _models_called(client) == ["primary", "second", "primary", "second"]
 
 
 async def test_reset_cooldowns_clears_quota_and_provider_down(
